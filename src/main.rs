@@ -34,7 +34,13 @@ async fn main() -> anyhow::Result<()> {
     let settings_path = std::env::args()
         .nth(1)
         .unwrap_or_else(|| "settings.js".to_string());
-    let settings = config::load(&settings_path)?;
+    let mut settings = config::load(&settings_path)?;
+    if let Ok(url) = std::env::var("DATABASE_URL") {
+        settings.database_url = url;
+    }
+    if let Ok(listen) = std::env::var("HORIZON_LISTEN") {
+        settings.listen = listen;
+    }
 
     let pool = store::connect(&settings.database_url).await?;
     info!("postgres connected, migrations applied");
