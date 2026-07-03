@@ -31,7 +31,8 @@ services:
     ports:
       - "127.0.0.1:8080:8080"
     volumes:
-      - ./settings.js:/app/settings.js:ro
+      - ./settings.json:/app/settings.json:ro
+      - ./hooks.d:/app/hooks.d:ro
       - ./secrets:/app/secrets:ro
       - horizon_logs:/app/logs
 
