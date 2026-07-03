@@ -139,20 +139,27 @@ pub fn load(path: &str) -> anyhow::Result<Settings> {
     let mut settings: Settings = serde_json::from_str(&raw)
         .map_err(|e| anyhow::anyhow!("parse {path}: {e}"))?;
 
-    let base_dir = std::path::Path::new(path)
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| std::path::Path::new("."));
-    let hooks_dir = match &settings.hooks_dir {
-        Some(d) if d.is_absolute() => d.clone(),
-        Some(d) => base_dir.join(d),
-        None => base_dir.join("hooks.d"),
-    };
+    let hooks_dir = resolve_hooks_dir(std::path::Path::new(path), &settings);
     let fragments = load_hook_dir(&hooks_dir)?;
     settings.hooks.extend(fragments);
 
     settings.validate()?;
     Ok(settings)
+}
+
+/// Resolve the hooks.d directory for a given settings file: an absolute
+/// `hooks_dir` is used as-is, a relative one (or the `hooks.d` default) is
+/// resolved against the settings file's directory.
+pub fn resolve_hooks_dir(settings_path: &std::path::Path, settings: &Settings) -> PathBuf {
+    let base_dir = settings_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    match &settings.hooks_dir {
+        Some(d) if d.is_absolute() => d.clone(),
+        Some(d) => base_dir.join(d),
+        None => base_dir.join("hooks.d"),
+    }
 }
 
 /// Load every `*.json` file in `dir` as a hook fragment. Each file may hold a
