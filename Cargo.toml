@@ -3,7 +3,12 @@ name = "horizon-webhook"
 version = "0.1.0"
 edition = "2021"
 
+[[bin]]
+name = "horizon"
+path = "src/main.rs"
+
 [dependencies]
+clap = { version = "4", features = ["derive", "env"] }
 axum = "0.7"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "io-util", "net", "time", "signal", "sync", "fs"] }
 tokio-util = { version = "0.7", features = ["io", "rt"] }
