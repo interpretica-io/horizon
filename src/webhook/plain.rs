@@ -10,7 +10,7 @@ use uuid::Uuid;
 use crate::config::PlainHook;
 use crate::executor::{Executor, Job, OnStatusCallback};
 use crate::store::{self, NewRun};
-use crate::webhook::{verify_signature, SigCheck};
+use crate::webhook::{apply_config_env, verify_signature, SigCheck};
 
 #[derive(Clone)]
 pub struct PlainState {
@@ -59,13 +59,28 @@ pub async fn handle(state: PlainState, headers: HeaderMap, body: Bytes) -> Respo
         timeout: Duration::from_secs(s.timeout_secs),
     });
 
+    // Body may or may not be JSON; only parse if env_from_body needs it.
+    let body_json = if state.cfg.env_from_body.is_empty() {
+        None
+    } else {
+        serde_json::from_slice::<serde_json::Value>(&body).ok()
+    };
+    let mut env: Vec<(String, String)> = Vec::new();
+    apply_config_env(
+        &mut env,
+        &state.cfg.name,
+        &state.cfg.env,
+        &state.cfg.env_from_body,
+        body_json.as_ref(),
+    );
+    // Built-in vars pushed last so they always win over configured ones.
+    env.push(("HORIZON_RUN_ID".into(), run_id.to_string()));
+    env.push(("HORIZON_HOOK".into(), state.cfg.name.clone()));
+
     let job = Job {
         run_id,
         command: state.cfg.command.clone(),
-        env: vec![
-            ("HORIZON_RUN_ID".into(), run_id.to_string()),
-            ("HORIZON_HOOK".into(), state.cfg.name.clone()),
-        ],
+        env,
         timeout: Duration::from_secs(state.cfg.timeout_secs),
         stdin: body.to_vec(),
         completion: None,
