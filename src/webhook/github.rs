@@ -12,7 +12,7 @@ use crate::executor::{Executor, GithubCompletion, Job, OnStatusCallback};
 use crate::github::api::CheckRunsApi;
 use crate::github::tokens::TokenCache;
 use crate::store::{self, DeliveryInsert, NewRun, RunStatus};
-use crate::webhook::{verify_signature, SigCheck};
+use crate::webhook::{apply_config_env, verify_signature, SigCheck};
 
 #[derive(Clone)]
 pub struct GithubState {
@@ -233,7 +233,18 @@ async fn enqueue_run(
         .installation_token(cfg.app_id, intent.installation_id)
         .await?;
 
-    let env = vec![
+    let mut env: Vec<(String, String)> = Vec::new();
+    // Configured static + payload-derived vars first...
+    let body_json = serde_json::from_slice::<serde_json::Value>(&body).ok();
+    apply_config_env(
+        &mut env,
+        &cfg.name,
+        &cfg.env,
+        &cfg.env_from_body,
+        body_json.as_ref(),
+    );
+    // ...then built-in vars, which always take precedence.
+    env.extend([
         ("HORIZON_RUN_ID".into(), run_id.to_string()),
         ("HORIZON_HOOK".into(), cfg.name.clone()),
         ("HORIZON_REPO".into(), intent.repo_full_name.clone()),
@@ -245,7 +256,7 @@ async fn enqueue_run(
             intent.installation_id.to_string(),
         ),
         ("HORIZON_GH_TOKEN".into(), token),
-    ];
+    ]);
 
     let on_status = cfg.on_status.as_ref().map(|s| OnStatusCallback {
         command: s.command.clone(),
