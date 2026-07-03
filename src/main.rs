@@ -5,14 +5,14 @@ mod github;
 mod store;
 mod webhook;
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
 
-use axum::body::Bytes;
-use axum::extract::Request;
-use axum::http::{HeaderMap, StatusCode};
+use axum::extract::{Request, State};
+use axum::http::{Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::get;
 use axum::Router;
 use tracing::{error, info, warn};
 
@@ -21,6 +21,19 @@ use crate::executor::Executor;
 use crate::github::api::CheckRunsApi;
 use crate::github::tokens::TokenCache;
 use crate::webhook::{github::GithubState, plain::PlainState};
+
+/// Max webhook body we buffer (GitHub caps payloads at 25 MiB).
+const MAX_BODY_BYTES: usize = 25 * 1024 * 1024;
+
+/// A hook resolved to everything it needs to run. Cheap to clone (all Arcs).
+#[derive(Clone)]
+enum HookRuntime {
+    Plain(PlainState),
+    Github(GithubState),
+}
+
+/// Path -> hook, swapped atomically on SIGHUP reload.
+type Registry = Arc<RwLock<HashMap<String, HookRuntime>>>;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -58,52 +71,46 @@ async fn main() -> anyhow::Result<()> {
         checks.clone(),
     );
 
-    let mut app: Router = Router::new();
+    let registry: Registry = Arc::new(RwLock::new(HashMap::new()));
+    build_registry(&settings.hooks, &registry, &pool, &executor, &checks, &tokens)?;
 
-    for hook in &settings.hooks {
-        match hook {
-            HookConfig::Plain(p) => {
-                let state = PlainState {
-                    cfg: Arc::new(p.clone()),
-                    pool: pool.clone(),
-                    executor: executor.clone(),
-                };
-                let path = p.path.clone();
-                info!(name = %p.name, path = %path, "registering plain hook");
-                app = app.route(
-                    &path,
-                    post(move |headers: HeaderMap, body: Bytes| {
-                        let state = state.clone();
-                        async move { webhook::plain::handle(state, headers, body).await }
-                    }),
-                );
+    // Reload hooks (settings.json + hooks.d) on SIGHUP, without restarting the
+    // server or dropping in-flight runs. On any failure the old set is kept.
+    #[cfg(unix)]
+    {
+        let registry = registry.clone();
+        let settings_path = settings_path.clone();
+        let pool = pool.clone();
+        let executor = executor.clone();
+        let checks = checks.clone();
+        let tokens = tokens.clone();
+        tokio::spawn(async move {
+            let mut hup = match tokio::signal::unix::signal(
+                tokio::signal::unix::SignalKind::hangup(),
+            ) {
+                Ok(s) => s,
+                Err(e) => {
+                    warn!(error=%e, "cannot install SIGHUP handler; reload disabled");
+                    return;
+                }
+            };
+            while hup.recv().await.is_some() {
+                info!("SIGHUP received, reloading hooks");
+                match config::load(&settings_path) {
+                    Ok(s) => match build_registry(
+                        &s.hooks, &registry, &pool, &executor, &checks, &tokens,
+                    ) {
+                        Ok(()) => info!(hooks = s.hooks.len(), "hooks reloaded"),
+                        Err(e) => {
+                            error!(error=%e, "reload failed, keeping previous hooks")
+                        }
+                    },
+                    Err(e) => {
+                        error!(error=%e, "reload: config load failed, keeping previous hooks")
+                    }
+                }
             }
-            HookConfig::GithubApp(g) => {
-                let pem = std::fs::read(&g.private_key_path).map_err(|e| {
-                    anyhow::anyhow!(
-                        "read private key {}: {e}",
-                        g.private_key_path.display()
-                    )
-                })?;
-                tokens.register_app(g.app_id, pem);
-                let state = GithubState {
-                    cfg: Arc::new(g.clone()),
-                    pool: pool.clone(),
-                    executor: executor.clone(),
-                    checks: checks.clone(),
-                    tokens: tokens.clone(),
-                };
-                let path = g.path.clone();
-                info!(name = %g.name, app_id = g.app_id, path = %path, "registering github_app hook");
-                app = app.route(
-                    &path,
-                    post(move |headers: HeaderMap, body: Bytes| {
-                        let state = state.clone();
-                        async move { webhook::github::handle(state, headers, body).await }
-                    }),
-                );
-            }
-        }
+        });
     }
 
     let api_state = Arc::new(api::ApiState { pool: pool.clone() });
@@ -120,7 +127,11 @@ async fn main() -> anyhow::Result<()> {
             let token = api_token.clone();
             async move { check_bearer(token, req, next).await }
         }));
-    app = app.nest("/api", api_router);
+
+    let app: Router = Router::new()
+        .nest("/api", api_router)
+        .fallback(dispatch_hook)
+        .with_state(registry.clone());
 
     let listener = tokio::net::TcpListener::bind(&settings.listen).await?;
     info!(addr = %settings.listen, "listening");
@@ -144,6 +155,88 @@ async fn main() -> anyhow::Result<()> {
     }
     pool_for_shutdown.close().await;
     Ok(())
+}
+
+/// Build a fresh path -> hook map from `hooks` and swap it into `registry`
+/// atomically. GitHub apps re-register their private key (idempotent). If any
+/// key can't be read, nothing is swapped and the previous registry stands.
+fn build_registry(
+    hooks: &[HookConfig],
+    registry: &Registry,
+    pool: &sqlx::PgPool,
+    executor: &Executor,
+    checks: &Arc<CheckRunsApi>,
+    tokens: &Arc<TokenCache>,
+) -> anyhow::Result<()> {
+    let mut map: HashMap<String, HookRuntime> = HashMap::with_capacity(hooks.len());
+    for hook in hooks {
+        match hook {
+            HookConfig::Plain(p) => {
+                info!(name = %p.name, path = %p.path, "registering plain hook");
+                map.insert(
+                    p.path.clone(),
+                    HookRuntime::Plain(PlainState {
+                        cfg: Arc::new(p.clone()),
+                        pool: pool.clone(),
+                        executor: executor.clone(),
+                    }),
+                );
+            }
+            HookConfig::GithubApp(g) => {
+                let pem = std::fs::read(&g.private_key_path).map_err(|e| {
+                    anyhow::anyhow!(
+                        "read private key {}: {e}",
+                        g.private_key_path.display()
+                    )
+                })?;
+                tokens.register_app(g.app_id, pem);
+                info!(name = %g.name, app_id = g.app_id, path = %g.path, "registering github_app hook");
+                map.insert(
+                    g.path.clone(),
+                    HookRuntime::Github(GithubState {
+                        cfg: Arc::new(g.clone()),
+                        pool: pool.clone(),
+                        executor: executor.clone(),
+                        checks: checks.clone(),
+                        tokens: tokens.clone(),
+                    }),
+                );
+            }
+        }
+    }
+    *registry.write().expect("registry lock") = map;
+    Ok(())
+}
+
+/// Catch-all handler: resolve the request path to a hook and dispatch it.
+async fn dispatch_hook(State(registry): State<Registry>, req: Request) -> Response {
+    let path = req.uri().path().to_string();
+    let runtime = registry
+        .read()
+        .expect("registry lock")
+        .get(&path)
+        .cloned();
+    let Some(runtime) = runtime else {
+        return (StatusCode::NOT_FOUND, "no hook\n").into_response();
+    };
+    if req.method() != Method::POST {
+        return (StatusCode::METHOD_NOT_ALLOWED, "method not allowed\n").into_response();
+    }
+    let (parts, body) = req.into_parts();
+    let bytes = match axum::body::to_bytes(body, MAX_BODY_BYTES).await {
+        Ok(b) => b,
+        Err(_) => {
+            return (StatusCode::PAYLOAD_TOO_LARGE, "body too large\n").into_response()
+        }
+    };
+    match runtime {
+        HookRuntime::Plain(state) => {
+            webhook::plain::handle(state, parts.headers, bytes).await
+        }
+        HookRuntime::Github(state) => {
+            webhook::github::handle(state, parts.headers, bytes).await
+        }
+    }
 }
 
 async fn check_bearer(
