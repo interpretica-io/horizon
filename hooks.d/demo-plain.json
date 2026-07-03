@@ -1,0 +1,20 @@
+{
+  "type": "plain",
+  "name": "demo-plain",
+  "path": "/hooks/demo",
+  "secret": "change-me",
+  "signature_header": "X-Hub-Signature-256",
+  "command": ["sh", "-c", "echo \"building $HORIZON_BRANCH (env=$DEPLOY_ENV)\"; cat > /tmp/last-payload.json"],
+  "timeout_secs": 30,
+  "env": {
+    "DEPLOY_ENV": "staging"
+  },
+  "env_from_body": {
+    "HORIZON_BRANCH": "branch",
+    "HORIZON_PR": "pull_request.number"
+  },
+  "on_status": {
+    "command": ["sh", "-c", "echo \"$(date -u +%FT%TZ) run=$HORIZON_RUN_ID status=$HORIZON_STATUS exit=$HORIZON_EXIT_CODE\" >> /tmp/horizon-status.log"],
+    "timeout_secs": 10
+  }
+}
