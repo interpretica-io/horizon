@@ -1,4 +1,5 @@
 mod api;
+mod cli;
 mod config;
 mod executor;
 mod github;
@@ -12,8 +13,9 @@ use axum::extract::{Request, State};
 use axum::http::{Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::Router;
+use clap::Parser;
 use tracing::{error, info, warn};
 
 use crate::config::HookConfig;
@@ -32,11 +34,29 @@ enum HookRuntime {
     Github(GithubState),
 }
 
-/// Path -> hook, swapped atomically on SIGHUP reload.
+/// Path -> hook, swapped atomically on reload.
 type Registry = Arc<RwLock<HashMap<String, HookRuntime>>>;
+
+/// Everything needed to rebuild the hook registry from disk. Shared by the
+/// SIGHUP handler and the `POST /api/reload` endpoint.
+#[derive(Clone)]
+struct AdminState {
+    settings_path: String,
+    registry: Registry,
+    pool: sqlx::PgPool,
+    executor: Executor,
+    checks: Arc<CheckRunsApi>,
+    tokens: Arc<TokenCache>,
+}
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let cli = cli::Cli::parse();
+    cli::run(cli).await
+}
+
+/// Run the webhook server against `settings_path`.
+pub(crate) async fn serve(settings_path: String) -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -44,9 +64,6 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
 
-    let settings_path = std::env::args()
-        .nth(1)
-        .unwrap_or_else(|| "settings.json".to_string());
     let mut settings = config::load(&settings_path)?;
     if let Ok(url) = std::env::var("DATABASE_URL") {
         settings.database_url = url;
@@ -74,16 +91,20 @@ async fn main() -> anyhow::Result<()> {
     let registry: Registry = Arc::new(RwLock::new(HashMap::new()));
     build_registry(&settings.hooks, &registry, &pool, &executor, &checks, &tokens)?;
 
+    let admin = Arc::new(AdminState {
+        settings_path: settings_path.clone(),
+        registry: registry.clone(),
+        pool: pool.clone(),
+        executor: executor.clone(),
+        checks: checks.clone(),
+        tokens: tokens.clone(),
+    });
+
     // Reload hooks (settings.json + hooks.d) on SIGHUP, without restarting the
     // server or dropping in-flight runs. On any failure the old set is kept.
     #[cfg(unix)]
     {
-        let registry = registry.clone();
-        let settings_path = settings_path.clone();
-        let pool = pool.clone();
-        let executor = executor.clone();
-        let checks = checks.clone();
-        let tokens = tokens.clone();
+        let admin = admin.clone();
         tokio::spawn(async move {
             let mut hup = match tokio::signal::unix::signal(
                 tokio::signal::unix::SignalKind::hangup(),
@@ -96,18 +117,9 @@ async fn main() -> anyhow::Result<()> {
             };
             while hup.recv().await.is_some() {
                 info!("SIGHUP received, reloading hooks");
-                match config::load(&settings_path) {
-                    Ok(s) => match build_registry(
-                        &s.hooks, &registry, &pool, &executor, &checks, &tokens,
-                    ) {
-                        Ok(()) => info!(hooks = s.hooks.len(), "hooks reloaded"),
-                        Err(e) => {
-                            error!(error=%e, "reload failed, keeping previous hooks")
-                        }
-                    },
-                    Err(e) => {
-                        error!(error=%e, "reload: config load failed, keeping previous hooks")
-                    }
+                match reload_hooks(&admin) {
+                    Ok(n) => info!(hooks = n, "hooks reloaded"),
+                    Err(e) => error!(error=%e, "reload failed, keeping previous hooks"),
                 }
             }
         });
@@ -118,15 +130,20 @@ async fn main() -> anyhow::Result<()> {
     if api_token.is_none() {
         warn!("api_token not set in settings — /api/* endpoints are unauthenticated");
     }
-    let api_router = Router::new()
+    let runs_router = Router::new()
         .route("/runs", get(api::list_runs))
         .route("/runs/:id", get(api::get_run))
         .route("/runs/:id/logs", get(api::get_run_logs))
-        .with_state(api_state)
-        .layer(middleware::from_fn(move |req: Request, next: Next| {
+        .with_state(api_state);
+    let reload_router = Router::new()
+        .route("/reload", post(admin_reload))
+        .with_state(admin.clone());
+    let api_router = runs_router.merge(reload_router).layer(middleware::from_fn(
+        move |req: Request, next: Next| {
             let token = api_token.clone();
             async move { check_bearer(token, req, next).await }
-        }));
+        },
+    ));
 
     let app: Router = Router::new()
         .nest("/api", api_router)
@@ -155,6 +172,38 @@ async fn main() -> anyhow::Result<()> {
     }
     pool_for_shutdown.close().await;
     Ok(())
+}
+
+/// Re-read config from disk and swap the hook registry. Returns the hook count.
+fn reload_hooks(admin: &AdminState) -> anyhow::Result<usize> {
+    let settings = config::load(&admin.settings_path)?;
+    build_registry(
+        &settings.hooks,
+        &admin.registry,
+        &admin.pool,
+        &admin.executor,
+        &admin.checks,
+        &admin.tokens,
+    )?;
+    Ok(settings.hooks.len())
+}
+
+/// `POST /api/reload` — trigger a hook reload from the CLI or any client.
+async fn admin_reload(State(admin): State<Arc<AdminState>>) -> Response {
+    match reload_hooks(&admin) {
+        Ok(n) => {
+            info!(hooks = n, "hooks reloaded via API");
+            (StatusCode::OK, format!("{{\"reloaded\":{n}}}\n")).into_response()
+        }
+        Err(e) => {
+            error!(error=%e, "API reload failed, keeping previous hooks");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("reload failed: {e}\n"),
+            )
+                .into_response()
+        }
+    }
 }
 
 /// Build a fresh path -> hook map from `hooks` and swap it into `registry`
