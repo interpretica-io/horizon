@@ -33,7 +33,7 @@ async fn main() -> anyhow::Result<()> {
 
     let settings_path = std::env::args()
         .nth(1)
-        .unwrap_or_else(|| "settings.js".to_string());
+        .unwrap_or_else(|| "settings.json".to_string());
     let mut settings = config::load(&settings_path)?;
     if let Ok(url) = std::env::var("DATABASE_URL") {
         settings.database_url = url;
