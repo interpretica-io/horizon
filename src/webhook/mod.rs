@@ -1,6 +1,8 @@
 pub mod github;
 pub mod plain;
 
+use std::collections::HashMap;
+
 use axum::http::HeaderMap;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
@@ -36,5 +38,62 @@ pub fn verify_signature(
         SigCheck::Mismatch
     } else {
         SigCheck::Ok
+    }
+}
+
+/// Look up a dotted path (e.g. `pull_request.number`) inside a JSON value.
+fn json_path<'a>(v: &'a serde_json::Value, path: &str) -> Option<&'a serde_json::Value> {
+    let mut cur = v;
+    for seg in path.split('.') {
+        cur = cur.get(seg)?;
+    }
+    Some(cur)
+}
+
+/// Render a scalar JSON value as an env-var string. Objects/arrays/null are skipped.
+fn json_scalar(v: &serde_json::Value) -> Option<String> {
+    match v {
+        serde_json::Value::String(s) => Some(s.clone()),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        serde_json::Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+/// Append configured static and body-derived env vars to `env`, in that order.
+/// `body_json` is the already-parsed request body (if any); when `env_from_body`
+/// is non-empty but the body isn't valid JSON, extraction is skipped with a warning.
+/// Built-in `HORIZON_*` vars are expected to be pushed by the caller *after* this,
+/// so they always take precedence.
+pub fn apply_config_env(
+    env: &mut Vec<(String, String)>,
+    hook_name: &str,
+    static_env: &HashMap<String, String>,
+    env_from_body: &HashMap<String, String>,
+    body_json: Option<&serde_json::Value>,
+) {
+    for (k, v) in static_env {
+        env.push((k.clone(), v.clone()));
+    }
+    if env_from_body.is_empty() {
+        return;
+    }
+    let Some(payload) = body_json else {
+        tracing::warn!(
+            hook = %hook_name,
+            "env_from_body configured but request body is not valid JSON; skipping"
+        );
+        return;
+    };
+    for (var, path) in env_from_body {
+        match json_path(payload, path).and_then(json_scalar) {
+            Some(val) => env.push((var.clone(), val)),
+            None => tracing::warn!(
+                hook = %hook_name,
+                var = %var,
+                path = %path,
+                "env_from_body: path missing or non-scalar; skipping"
+            ),
+        }
     }
 }
