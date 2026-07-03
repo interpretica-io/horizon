@@ -1,0 +1,47 @@
+# Production compose: pulls the prebuilt image, no local build.
+#
+#   1. put settings.json + hooks.d/ (+ secrets/ for GitHub apps) next to this file
+#   2. docker compose up -d
+#   3. upgrade later with: docker compose pull && docker compose up -d
+#
+# Override the image tag with HORIZON_IMAGE, e.g.
+#   HORIZON_IMAGE=ghcr.io/interpretica-io/horizon:v0.1.0 docker compose up -d
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: horizon-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: horizon
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-horizon}
+      POSTGRES_DB: horizon
+    volumes:
+      - horizon_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U horizon -d horizon"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  horizon:
+    image: ${HORIZON_IMAGE:-ghcr.io/interpretica-io/horizon:latest}
+    container_name: horizon-webhook
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      RUST_LOG: ${RUST_LOG:-info}
+      DATABASE_URL: postgres://horizon:${POSTGRES_PASSWORD:-horizon}@postgres:5432/horizon
+      HORIZON_LISTEN: 0.0.0.0:8080
+    ports:
+      - "${HORIZON_BIND:-127.0.0.1:8080}:8080"
+    volumes:
+      - ./settings.json:/app/settings.json:ro
+      - ./hooks.d:/app/hooks.d:ro
+      - ./secrets:/app/secrets:ro
+      - horizon_logs:/app/logs
+
+volumes:
+  horizon_pgdata:
+  horizon_logs:
