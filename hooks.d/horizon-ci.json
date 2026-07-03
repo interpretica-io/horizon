@@ -1,0 +1,21 @@
+{
+  "type": "github_app",
+  "name": "horizon-ci",
+  "path": "/gh/horizon-ci",
+  "app_id": 123456,
+  "private_key_path": "./secrets/horizon-ci.pem",
+  "webhook_secret": "change-me-too",
+  "check_name": "horizon",
+  "env": {
+    "SLACK_WEBHOOK": "https://hooks.slack.com/services/CHANGE/ME"
+  },
+  "command": [
+    "sh", "-c",
+    "git clone --depth=1 https://x-access-token:$HORIZON_GH_TOKEN@github.com/$HORIZON_REPO.git work && cd work && git fetch --depth=1 origin $HORIZON_HEAD_SHA && git checkout $HORIZON_HEAD_SHA && make ci"
+  ],
+  "command_timeout_secs": 1800,
+  "on_status": {
+    "command": ["sh", "-c", "curl -s -X POST $SLACK_WEBHOOK -d \"{\\\"text\\\":\\\"$HORIZON_REPO@$HORIZON_HEAD_SHA → $HORIZON_STATUS\\\"}\""],
+    "timeout_secs": 15
+  }
+}
