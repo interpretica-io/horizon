@@ -1,0 +1,30 @@
+[Unit]
+Description=Horizon webhook runner
+Documentation=https://github.com/interpretica-io/horizon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=horizon
+Group=horizon
+WorkingDirectory=/etc/horizon
+ExecStart=/usr/local/bin/horizon serve /etc/horizon/settings.json
+# `horizon reload` / systemctl reload -> SIGHUP -> re-read settings.json + hooks.d
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=2
+
+Environment=RUST_LOG=info
+# Horizon requires PostgreSQL. Point this at your database (or set it in an
+# override: systemctl edit horizon).
+Environment=DATABASE_URL=postgres://horizon:horizon@127.0.0.1:5432/horizon
+
+# Hardening.
+NoNewPrivileges=true
+ProtectSystem=full
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
