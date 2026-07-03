@@ -1,4 +1,5 @@
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 #[derive(Debug, Deserialize, Clone)]
@@ -10,7 +11,14 @@ pub struct Settings {
     pub logs_dir: PathBuf,
     #[serde(default)]
     pub executor: ExecutorConfig,
+    /// Hooks defined inline in the main settings file. Additional hooks are
+    /// loaded from `hooks_dir` (see below) and appended to this list.
+    #[serde(default)]
     pub hooks: Vec<HookConfig>,
+    /// Directory of per-hook JSON fragments (Linux `.d` style). Relative paths
+    /// resolve against the settings file's directory. Defaults to `hooks.d`.
+    #[serde(default)]
+    pub hooks_dir: Option<PathBuf>,
     #[serde(default)]
     pub api_token: Option<String>,
 }
@@ -63,6 +71,12 @@ pub struct PlainHook {
     pub timeout_secs: u64,
     #[serde(default)]
     pub on_status: Option<OnStatus>,
+    /// Static env vars merged into the command's environment.
+    #[serde(default)]
+    pub env: HashMap<String, String>,
+    /// Map of env var name -> dotted JSON path in the request body.
+    #[serde(default)]
+    pub env_from_body: HashMap<String, String>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -79,6 +93,12 @@ pub struct GithubAppHook {
     pub check_name: String,
     #[serde(default)]
     pub on_status: Option<OnStatus>,
+    /// Static env vars merged into the command's environment.
+    #[serde(default)]
+    pub env: HashMap<String, String>,
+    /// Map of env var name -> dotted JSON path in the webhook payload.
+    #[serde(default)]
+    pub env_from_body: HashMap<String, String>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -116,16 +136,109 @@ fn default_on_status_timeout() -> u64 {
 pub fn load(path: &str) -> anyhow::Result<Settings> {
     let raw = std::fs::read_to_string(path)
         .map_err(|e| anyhow::anyhow!("read {path}: {e}"))?;
-    let settings: Settings = serde_json::from_str(&raw)
+    let mut settings: Settings = serde_json::from_str(&raw)
         .map_err(|e| anyhow::anyhow!("parse {path}: {e}"))?;
+
+    let base_dir = std::path::Path::new(path)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let hooks_dir = match &settings.hooks_dir {
+        Some(d) if d.is_absolute() => d.clone(),
+        Some(d) => base_dir.join(d),
+        None => base_dir.join("hooks.d"),
+    };
+    let fragments = load_hook_dir(&hooks_dir)?;
+    settings.hooks.extend(fragments);
+
     settings.validate()?;
     Ok(settings)
+}
+
+/// Load every `*.json` file in `dir` as a hook fragment. Each file may hold a
+/// single hook object or an array of hooks. Files are read in sorted filename
+/// order. A missing directory is not an error (returns an empty list).
+fn load_hook_dir(dir: &std::path::Path) -> anyhow::Result<Vec<HookConfig>> {
+    if !dir.exists() {
+        return Ok(Vec::new());
+    }
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map_err(|e| anyhow::anyhow!("read hooks dir {}: {e}", dir.display()))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.is_file() && p.extension().map(|x| x == "json").unwrap_or(false)
+        })
+        .collect();
+    files.sort();
+
+    let mut out = Vec::new();
+    for path in files {
+        let raw = std::fs::read_to_string(&path)
+            .map_err(|e| anyhow::anyhow!("read {}: {e}", path.display()))?;
+        // Parse to Value first so we can dispatch on shape and still surface a
+        // precise field-level error for the concrete hook type.
+        let val: serde_json::Value = serde_json::from_str(&raw)
+            .map_err(|e| anyhow::anyhow!("parse {}: {e}", path.display()))?;
+        if val.is_array() {
+            let hooks: Vec<HookConfig> = serde_json::from_value(val)
+                .map_err(|e| anyhow::anyhow!("parse {}: {e}", path.display()))?;
+            out.extend(hooks);
+        } else {
+            let hook: HookConfig = serde_json::from_value(val)
+                .map_err(|e| anyhow::anyhow!("parse {}: {e}", path.display()))?;
+            out.push(hook);
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hooks_dir_orders_by_filename_and_accepts_single_or_array() {
+        let dir = std::env::temp_dir().join("horizon-hooksd-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Deliberately out of order on disk; must load a, b, c by filename.
+        std::fs::write(
+            dir.join("20-b.json"),
+            r#"{"type":"plain","name":"b","path":"/b","secret":"s","command":["true"]}"#,
+        )
+        .unwrap();
+        // A file may hold an array of hooks.
+        std::fs::write(
+            dir.join("10-ac.json"),
+            r#"[
+              {"type":"plain","name":"a","path":"/a","secret":"s","command":["true"]},
+              {"type":"plain","name":"c","path":"/c","secret":"s","command":["true"]}
+            ]"#,
+        )
+        .unwrap();
+        // Non-json files are ignored.
+        std::fs::write(dir.join("notes.txt"), "ignore me").unwrap();
+
+        let hooks = load_hook_dir(&dir).unwrap();
+        let names: Vec<&str> = hooks.iter().map(|h| h.name()).collect();
+        assert_eq!(names, ["a", "c", "b"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_hooks_dir_is_not_an_error() {
+        let dir = std::env::temp_dir().join("horizon-hooksd-does-not-exist-xyz");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(load_hook_dir(&dir).unwrap().is_empty());
+    }
 }
 
 impl Settings {
     fn validate(&self) -> anyhow::Result<()> {
         if self.hooks.is_empty() {
-            anyhow::bail!("no hooks configured");
+            anyhow::bail!("no hooks configured (none inline and none found in hooks.d)");
         }
         let mut seen_paths = std::collections::HashSet::new();
         let mut seen_names = std::collections::HashSet::new();
