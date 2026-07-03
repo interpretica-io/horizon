@@ -19,7 +19,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY --from=builder /app/target/release/horizon-webhook /usr/local/bin/horizon-webhook
-RUN mkdir -p /app/logs /app/secrets
+RUN mkdir -p /app/logs /app/secrets /app/hooks.d
 EXPOSE 8080
 ENTRYPOINT ["horizon-webhook"]
-CMD ["/app/settings.js"]
+CMD ["/app/settings.json"]
