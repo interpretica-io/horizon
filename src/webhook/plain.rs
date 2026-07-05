@@ -10,7 +10,7 @@ use uuid::Uuid;
 use crate::config::PlainHook;
 use crate::executor::{Executor, Job, OnStatusCallback};
 use crate::store::{self, NewRun};
-use crate::webhook::{apply_config_env, verify_signature, SigCheck};
+use crate::webhook::{apply_config_env, bearer_token_ok, verify_signature, SigCheck};
 
 #[derive(Clone)]
 pub struct PlainState {
@@ -20,18 +20,29 @@ pub struct PlainState {
 }
 
 pub async fn handle(state: PlainState, headers: HeaderMap, body: Bytes) -> Response {
-    match verify_signature(&headers, &state.cfg.signature_header, &state.cfg.secret, &body) {
-        SigCheck::Ok => {}
-        SigCheck::MissingHeader => {
-            warn!(hook = %state.cfg.name, "missing signature");
-            return (StatusCode::UNAUTHORIZED, "missing signature\n").into_response();
+    // Auth: every configured mechanism must pass. A hook has `secret` (HMAC),
+    // `token` (bearer), or both; validation guarantees at least one is set.
+    if let Some(secret) = &state.cfg.secret {
+        match verify_signature(&headers, &state.cfg.signature_header, secret, &body) {
+            SigCheck::Ok => {}
+            SigCheck::MissingHeader => {
+                warn!(hook = %state.cfg.name, "missing signature");
+                return (StatusCode::UNAUTHORIZED, "missing signature\n").into_response();
+            }
+            SigCheck::BadHeader => {
+                return (StatusCode::BAD_REQUEST, "invalid signature header\n")
+                    .into_response();
+            }
+            SigCheck::Mismatch => {
+                warn!(hook = %state.cfg.name, "signature mismatch");
+                return (StatusCode::UNAUTHORIZED, "bad signature\n").into_response();
+            }
         }
-        SigCheck::BadHeader => {
-            return (StatusCode::BAD_REQUEST, "invalid signature header\n").into_response();
-        }
-        SigCheck::Mismatch => {
-            warn!(hook = %state.cfg.name, "signature mismatch");
-            return (StatusCode::UNAUTHORIZED, "bad signature\n").into_response();
+    }
+    if let Some(token) = &state.cfg.token {
+        if !bearer_token_ok(&headers, token) {
+            warn!(hook = %state.cfg.name, "missing or bad bearer token");
+            return (StatusCode::UNAUTHORIZED, "bad token\n").into_response();
         }
     }
 
