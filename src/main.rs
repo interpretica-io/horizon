@@ -59,8 +59,7 @@ async fn main() -> anyhow::Result<()> {
 pub(crate) async fn serve(settings_path: String) -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
 
@@ -89,7 +88,14 @@ pub(crate) async fn serve(settings_path: String) -> anyhow::Result<()> {
     );
 
     let registry: Registry = Arc::new(RwLock::new(HashMap::new()));
-    build_registry(&settings.hooks, &registry, &pool, &executor, &checks, &tokens)?;
+    build_registry(
+        &settings.hooks,
+        &registry,
+        &pool,
+        &executor,
+        &checks,
+        &tokens,
+    )?;
 
     let admin = Arc::new(AdminState {
         settings_path: settings_path.clone(),
@@ -106,15 +112,14 @@ pub(crate) async fn serve(settings_path: String) -> anyhow::Result<()> {
     {
         let admin = admin.clone();
         tokio::spawn(async move {
-            let mut hup = match tokio::signal::unix::signal(
-                tokio::signal::unix::SignalKind::hangup(),
-            ) {
-                Ok(s) => s,
-                Err(e) => {
-                    warn!(error=%e, "cannot install SIGHUP handler; reload disabled");
-                    return;
-                }
-            };
+            let mut hup =
+                match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        warn!(error=%e, "cannot install SIGHUP handler; reload disabled");
+                        return;
+                    }
+                };
             while hup.recv().await.is_some() {
                 info!("SIGHUP received, reloading hooks");
                 match reload_hooks(&admin) {
@@ -233,10 +238,7 @@ fn build_registry(
             }
             HookConfig::GithubApp(g) => {
                 let pem = std::fs::read(&g.private_key_path).map_err(|e| {
-                    anyhow::anyhow!(
-                        "read private key {}: {e}",
-                        g.private_key_path.display()
-                    )
+                    anyhow::anyhow!("read private key {}: {e}", g.private_key_path.display())
                 })?;
                 tokens.register_app(g.app_id, pem);
                 info!(name = %g.name, app_id = g.app_id, path = %g.path, "registering github_app hook");
@@ -260,11 +262,7 @@ fn build_registry(
 /// Catch-all handler: resolve the request path to a hook and dispatch it.
 async fn dispatch_hook(State(registry): State<Registry>, req: Request) -> Response {
     let path = req.uri().path().to_string();
-    let runtime = registry
-        .read()
-        .expect("registry lock")
-        .get(&path)
-        .cloned();
+    let runtime = registry.read().expect("registry lock").get(&path).cloned();
     let Some(runtime) = runtime else {
         return (StatusCode::NOT_FOUND, "no hook\n").into_response();
     };
@@ -274,25 +272,15 @@ async fn dispatch_hook(State(registry): State<Registry>, req: Request) -> Respon
     let (parts, body) = req.into_parts();
     let bytes = match axum::body::to_bytes(body, MAX_BODY_BYTES).await {
         Ok(b) => b,
-        Err(_) => {
-            return (StatusCode::PAYLOAD_TOO_LARGE, "body too large\n").into_response()
-        }
+        Err(_) => return (StatusCode::PAYLOAD_TOO_LARGE, "body too large\n").into_response(),
     };
     match runtime {
-        HookRuntime::Plain(state) => {
-            webhook::plain::handle(state, parts.headers, bytes).await
-        }
-        HookRuntime::Github(state) => {
-            webhook::github::handle(state, parts.headers, bytes).await
-        }
+        HookRuntime::Plain(state) => webhook::plain::handle(state, parts.headers, bytes).await,
+        HookRuntime::Github(state) => webhook::github::handle(state, parts.headers, bytes).await,
     }
 }
 
-async fn check_bearer(
-    token: Option<Arc<String>>,
-    req: Request,
-    next: Next,
-) -> Response {
+async fn check_bearer(token: Option<Arc<String>>, req: Request, next: Next) -> Response {
     let Some(expected) = token else {
         return next.run(req).await;
     };

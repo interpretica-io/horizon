@@ -24,7 +24,12 @@ pub struct GithubState {
 }
 
 pub async fn handle(state: GithubState, headers: HeaderMap, body: Bytes) -> Response {
-    match verify_signature(&headers, "X-Hub-Signature-256", &state.cfg.webhook_secret, &body) {
+    match verify_signature(
+        &headers,
+        "X-Hub-Signature-256",
+        &state.cfg.webhook_secret,
+        &body,
+    ) {
         SigCheck::Ok => {}
         SigCheck::MissingHeader => {
             return (StatusCode::UNAUTHORIZED, "missing signature\n").into_response();
@@ -55,8 +60,7 @@ pub async fn handle(state: GithubState, headers: HeaderMap, body: Bytes) -> Resp
         return (StatusCode::OK, "pong\n").into_response();
     }
 
-    match store::insert_delivery(&state.pool, &delivery_id, &state.cfg.name, event.as_deref())
-        .await
+    match store::insert_delivery(&state.pool, &delivery_id, &state.cfg.name, event.as_deref()).await
     {
         Ok(DeliveryInsert::Inserted) => {}
         Ok(DeliveryInsert::Duplicate) => {
@@ -83,9 +87,7 @@ pub async fn handle(state: GithubState, headers: HeaderMap, body: Bytes) -> Resp
         let event = event.clone().unwrap_or_default();
         let body = body.clone();
         async move {
-            if let Err(e) =
-                enqueue_run(state, intent, delivery_id, event, body).await
-            {
+            if let Err(e) = enqueue_run(state, intent, delivery_id, event, body).await {
                 error!(error=%e, "enqueue_run failed");
             }
         }

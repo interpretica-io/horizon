@@ -84,7 +84,10 @@ pub async fn get_run_logs(
     f.read_to_end(&mut buf).await.map_err(internal)?;
 
     Ok((
-        [(axum::http::header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; charset=utf-8",
+        )],
         buf,
     )
         .into_response())

@@ -30,8 +30,7 @@ pub async fn handle(state: PlainState, headers: HeaderMap, body: Bytes) -> Respo
                 return (StatusCode::UNAUTHORIZED, "missing signature\n").into_response();
             }
             SigCheck::BadHeader => {
-                return (StatusCode::BAD_REQUEST, "invalid signature header\n")
-                    .into_response();
+                return (StatusCode::BAD_REQUEST, "invalid signature header\n").into_response();
             }
             SigCheck::Mismatch => {
                 warn!(hook = %state.cfg.name, "signature mismatch");

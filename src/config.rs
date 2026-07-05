@@ -141,10 +141,9 @@ fn default_on_status_timeout() -> u64 {
 }
 
 pub fn load(path: &str) -> anyhow::Result<Settings> {
-    let raw = std::fs::read_to_string(path)
-        .map_err(|e| anyhow::anyhow!("read {path}: {e}"))?;
-    let mut settings: Settings = serde_json::from_str(&raw)
-        .map_err(|e| anyhow::anyhow!("parse {path}: {e}"))?;
+    let raw = std::fs::read_to_string(path).map_err(|e| anyhow::anyhow!("read {path}: {e}"))?;
+    let mut settings: Settings =
+        serde_json::from_str(&raw).map_err(|e| anyhow::anyhow!("parse {path}: {e}"))?;
 
     let hooks_dir = resolve_hooks_dir(std::path::Path::new(path), &settings);
     let fragments = load_hook_dir(&hooks_dir)?;
@@ -179,9 +178,7 @@ fn load_hook_dir(dir: &std::path::Path) -> anyhow::Result<Vec<HookConfig>> {
     let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
         .map_err(|e| anyhow::anyhow!("read hooks dir {}: {e}", dir.display()))?
         .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| {
-            p.is_file() && p.extension().map(|x| x == "json").unwrap_or(false)
-        })
+        .filter(|p| p.is_file() && p.extension().map(|x| x == "json").unwrap_or(false))
         .collect();
     files.sort();
 

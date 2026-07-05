@@ -74,9 +74,8 @@ impl TokenCache {
 
     async fn refresh(&self, app_id: i64, installation_id: i64) -> anyhow::Result<String> {
         let jwt = self.sign_app_jwt(app_id)?;
-        let url = format!(
-            "https://api.github.com/app/installations/{installation_id}/access_tokens"
-        );
+        let url =
+            format!("https://api.github.com/app/installations/{installation_id}/access_tokens");
         let resp = self
             .http
             .post(&url)

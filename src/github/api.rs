@@ -24,7 +24,10 @@ impl CheckRunsApi {
         head_sha: &str,
         external_id: &str,
     ) -> anyhow::Result<i64> {
-        let token = self.tokens.installation_token(app_id, installation_id).await?;
+        let token = self
+            .tokens
+            .installation_token(app_id, installation_id)
+            .await?;
         let url = format!("https://api.github.com/repos/{repo_full_name}/check-runs");
 
         #[derive(Serialize)]
@@ -76,10 +79,12 @@ impl CheckRunsApi {
         title: &str,
         summary: &str,
     ) -> anyhow::Result<()> {
-        let token = self.tokens.installation_token(app_id, installation_id).await?;
-        let url = format!(
-            "https://api.github.com/repos/{repo_full_name}/check-runs/{check_run_id}"
-        );
+        let token = self
+            .tokens
+            .installation_token(app_id, installation_id)
+            .await?;
+        let url =
+            format!("https://api.github.com/repos/{repo_full_name}/check-runs/{check_run_id}");
 
         #[derive(Serialize)]
         struct Output<'a> {

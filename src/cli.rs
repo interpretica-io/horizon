@@ -7,7 +7,11 @@ use clap::{Args, Parser, Subcommand};
 use crate::config::{self, HookConfig, Settings};
 
 #[derive(Parser)]
-#[command(name = "horizon", version, about = "Horizon webhook runner & control CLI")]
+#[command(
+    name = "horizon",
+    version,
+    about = "Horizon webhook runner & control CLI"
+)]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Option<Command>,
@@ -167,10 +171,9 @@ enum Action {
 }
 
 pub async fn run(cli: Cli) -> anyhow::Result<()> {
-    match cli
-        .command
-        .unwrap_or(Command::Serve { settings: PathBuf::from("settings.json") })
-    {
+    match cli.command.unwrap_or(Command::Serve {
+        settings: PathBuf::from("settings.json"),
+    }) {
         Command::Serve { settings } => crate::serve(path_str(&settings)?).await,
         Command::Reload(client) => cmd_reload(&client).await,
         Command::Hooks { command } => match command {
@@ -203,9 +206,11 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
                 };
                 cmd_hooks_add(opts, &client).await
             }
-            HooksCommand::Rm { name, client, no_reload } => {
-                cmd_hooks_rm(&name, &client, no_reload).await
-            }
+            HooksCommand::Rm {
+                name,
+                client,
+                no_reload,
+            } => cmd_hooks_rm(&name, &client, no_reload).await,
         },
         Command::Runs { command } => match command {
             RunsCommand::Ls { client, limit } => cmd_runs_ls(&client, limit).await,
@@ -365,15 +370,19 @@ async fn cmd_hooks_add(opts: AddOpts, client: &ClientArgs) -> anyhow::Result<()>
 
     // Produce the fragment JSON and the filename stem, from a file or the flags.
     let (raw, stem, generated) = if let Some(file) = &opts.from_file {
-        let raw = std::fs::read_to_string(file)
-            .with_context(|| format!("read {}", file.display()))?;
+        let raw =
+            std::fs::read_to_string(file).with_context(|| format!("read {}", file.display()))?;
         let val: serde_json::Value =
             serde_json::from_str(&raw).with_context(|| format!("parse {}", file.display()))?;
         let stem = opts
             .name
             .clone()
             .or_else(|| val.get("name").and_then(|v| v.as_str()).map(str::to_string))
-            .or_else(|| file.file_stem().and_then(|s| s.to_str()).map(str::to_string))
+            .or_else(|| {
+                file.file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(str::to_string)
+            })
             .context("cannot determine fragment name; pass a NAME")?;
         (raw, stem, None)
     } else {
@@ -382,16 +391,21 @@ async fn cmd_hooks_add(opts: AddOpts, client: &ClientArgs) -> anyhow::Result<()>
 
     let dest = hooks_dir.join(format!("{stem}.json"));
     if dest.exists() {
-        bail!("{} already exists (pick another name or remove it first)", dest.display());
+        bail!(
+            "{} already exists (pick another name or remove it first)",
+            dest.display()
+        );
     }
-    std::fs::write(&dest, raw.as_bytes())
-        .with_context(|| format!("write {}", dest.display()))?;
+    std::fs::write(&dest, raw.as_bytes()).with_context(|| format!("write {}", dest.display()))?;
 
     // Validate the merged config; revert on failure so we never leave a broken
     // fragment behind that would fail the next reload.
     if let Err(e) = config::load(path_str(&client.config)?.as_str()) {
         let _ = std::fs::remove_file(&dest);
-        bail!("config invalid after adding {}, reverted: {e}", dest.display());
+        bail!(
+            "config invalid after adding {}, reverted: {e}",
+            dest.display()
+        );
     }
     println!("added {}", dest.display());
     let base = resolve_base(client);
@@ -409,7 +423,10 @@ async fn cmd_hooks_add(opts: AddOpts, client: &ClientArgs) -> anyhow::Result<()>
             );
         }
         Some(g) => {
-            println!("secret: {}   (HMAC-sign the body: X-Hub-Signature-256)", g.value);
+            println!(
+                "secret: {}   (HMAC-sign the body: X-Hub-Signature-256)",
+                g.value
+            );
         }
         None => {}
     }
@@ -424,16 +441,19 @@ async fn cmd_hooks_add(opts: AddOpts, client: &ClientArgs) -> anyhow::Result<()>
 ///
 /// Auth precedence: explicit --secret (HMAC) > explicit --token (bearer) >
 /// a freshly generated bearer token (the default — simplest to call).
-fn build_simple_hook(
-    opts: &AddOpts,
-) -> anyhow::Result<(String, String, Option<GeneratedAuth>)> {
-    let name = opts.name.clone().context(
-        "provide a hook NAME (simple mode), or --from-file for a full JSON fragment",
-    )?;
-    let command = opts.command.clone().context(
-        "simple mode needs --command; for anything more complex use --from-file",
-    )?;
-    let path = opts.path.clone().unwrap_or_else(|| format!("/hooks/{name}"));
+fn build_simple_hook(opts: &AddOpts) -> anyhow::Result<(String, String, Option<GeneratedAuth>)> {
+    let name = opts
+        .name
+        .clone()
+        .context("provide a hook NAME (simple mode), or --from-file for a full JSON fragment")?;
+    let command = opts
+        .command
+        .clone()
+        .context("simple mode needs --command; for anything more complex use --from-file")?;
+    let path = opts
+        .path
+        .clone()
+        .unwrap_or_else(|| format!("/hooks/{name}"));
 
     let (auth_field, auth_value, generated) = if let Some(s) = &opts.secret {
         ("secret", s.clone(), None)
@@ -441,7 +461,14 @@ fn build_simple_hook(
         ("token", t.clone(), None)
     } else {
         let t = random_hex();
-        ("token", t.clone(), Some(GeneratedAuth { kind: "token", value: t }))
+        (
+            "token",
+            t.clone(),
+            Some(GeneratedAuth {
+                kind: "token",
+                value: t,
+            }),
+        )
     };
 
     let mut hook = serde_json::json!({
@@ -491,8 +518,7 @@ async fn cmd_hooks_rm(name: &str, client: &ClientArgs, no_reload: bool) -> anyho
         .with_context(|| format!("read/parse {}", client.config.display()))?;
     let hooks_dir = config::resolve_hooks_dir(&client.config, &settings);
     let target = find_fragment_file(&hooks_dir, name)?;
-    std::fs::remove_file(&target)
-        .with_context(|| format!("remove {}", target.display()))?;
+    std::fs::remove_file(&target).with_context(|| format!("remove {}", target.display()))?;
     println!("removed {}", target.display());
     if !no_reload {
         cmd_reload(client).await?;
