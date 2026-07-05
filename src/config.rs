@@ -63,7 +63,14 @@ impl HookConfig {
 pub struct PlainHook {
     pub name: String,
     pub path: String,
-    pub secret: String,
+    /// HMAC-SHA256 secret. The caller signs the body (GitHub-style). Optional
+    /// if `token` is set instead.
+    #[serde(default)]
+    pub secret: Option<String>,
+    /// Shared bearer token. The caller sends `Authorization: Bearer <token>` —
+    /// no signing. Simpler than `secret`; optional if `secret` is set.
+    #[serde(default)]
+    pub token: Option<String>,
     #[serde(default = "default_sig_header")]
     pub signature_header: String,
     pub command: Vec<String>,
@@ -263,6 +270,12 @@ impl Settings {
                 HookConfig::Plain(p) => {
                     if p.command.is_empty() {
                         anyhow::bail!("hook '{}' has empty command", p.name);
+                    }
+                    if p.secret.is_none() && p.token.is_none() {
+                        anyhow::bail!(
+                            "hook '{}' must set `secret` (HMAC) or `token` (bearer)",
+                            p.name
+                        );
                     }
                 }
                 HookConfig::GithubApp(g) => {
