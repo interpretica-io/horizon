@@ -32,3 +32,24 @@ futures = "0.3"
 [profile.release]
 lto = "thin"
 strip = "symbols"
+
+# `cargo deb` builds a Debian/Ubuntu package:
+#   cargo install cargo-deb && cargo deb
+[package.metadata.deb]
+name = "horizon"
+maintainer = "Maxim Menshikov <maximmenshchikov@gmail.com>"
+copyright = "2026, Interpretica"
+license-file = ["LICENSE", "0"]
+extended-description = "Horizon receives signed HTTP webhooks and runs commands in response, with per-run logs, a control CLI, and GitHub App check-run reporting."
+section = "utils"
+priority = "optional"
+depends = "$auto"
+recommends = "postgresql"
+conf-files = ["/etc/horizon/settings.json"]
+maintainer-scripts = "deploy/debian/"
+assets = [
+    ["target/release/horizon", "usr/bin/", "755"],
+    ["deploy/horizon.service", "lib/systemd/system/horizon.service", "644"],
+    ["deploy/settings.default.json", "etc/horizon/settings.json", "644"],
+    ["README.md", "usr/share/doc/horizon/README.md", "644"],
+]

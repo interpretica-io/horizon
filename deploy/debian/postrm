@@ -1,0 +1,21 @@
+#!/bin/sh
+# Disable on remove; drop data (but not the packaged config) on purge.
+set -e
+
+case "$1" in
+  remove)
+    if [ -d /run/systemd/system ]; then
+      systemctl disable horizon.service >/dev/null 2>&1 || true
+      systemctl daemon-reload || true
+    fi
+    ;;
+  purge)
+    rm -rf /var/lib/horizon
+    rm -rf /etc/horizon/hooks.d /etc/horizon/secrets
+    if id horizon >/dev/null 2>&1; then
+      deluser --system horizon >/dev/null 2>&1 || true
+    fi
+    ;;
+esac
+
+exit 0

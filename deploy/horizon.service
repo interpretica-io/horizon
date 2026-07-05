@@ -9,7 +9,7 @@ Type=simple
 User=horizon
 Group=horizon
 WorkingDirectory=/etc/horizon
-ExecStart=/usr/local/bin/horizon serve /etc/horizon/settings.json
+ExecStart=/usr/bin/horizon serve /etc/horizon/settings.json
 # `horizon reload` / systemctl reload -> SIGHUP -> re-read settings.json + hooks.d
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure

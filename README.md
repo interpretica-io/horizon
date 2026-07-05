@@ -22,7 +22,7 @@ the variants below.
 | Variant | Best for | Postgres | Binary |
 |---|---|---|---|
 | A. Docker Compose | most servers | bundled | prebuilt image (GHCR) |
-| B. Bare metal + systemd | no Docker | you provide | static musl binary |
+| B. Ubuntu/Debian `.deb` | apt-managed hosts | recommended by pkg | packaged binary |
 | C. From source | development | you provide | `cargo build` |
 
 ---
@@ -90,55 +90,56 @@ docker compose pull && docker compose up -d
 
 ---
 
-### Variant B — Bare metal + systemd
+### Variant B — Ubuntu / Debian package (`.deb`)
 
-Installs a static binary and a systemd unit. You provide PostgreSQL.
+The native option: `apt` installs the binary, the systemd unit, the `horizon`
+service user, and `/etc/horizon`, and pulls in PostgreSQL.
 
-**Prerequisites:** Linux (x86_64 or aarch64), systemd, a reachable PostgreSQL.
-
-**1. Run the installer** (downloads the binary, creates the `horizon` user,
-`/etc/horizon`, and the systemd unit):
+**1. Install the package** — download the `.deb` for your arch from the
+[latest release](https://github.com/interpretica-io/horizon/releases/latest):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/interpretica-io/horizon/main/deploy/install.sh | sudo bash
+sudo apt install ./horizon_*.deb
 ```
 
-**2. Provision the database** (skip if you already have one):
+`postgresql` is a recommended dependency, so apt installs it unless you opt out.
+
+**2. Create the database** (skip if you point at an existing one):
 
 ```bash
 sudo -u postgres psql -c "CREATE USER horizon PASSWORD 'horizon';"
 sudo -u postgres psql -c "CREATE DATABASE horizon OWNER horizon;"
 ```
 
-**3. Point Horizon at the database.** Either edit `database_url` in
-`/etc/horizon/settings.json`, or set it in a unit override:
+**3. Configure:** edit `/etc/horizon/settings.json` (set `api_token`; check
+`database_url`).
+
+**4. Add a hook and start:**
 
 ```bash
-sudo systemctl edit horizon
-# [Service]
-# Environment=DATABASE_URL=postgres://horizon:horizon@127.0.0.1:5432/horizon
-```
-
-**4. Configure:** edit `/etc/horizon/settings.json` (set `api_token`) and drop
-hook fragments into `/etc/horizon/hooks.d/`.
-
-**5. Start and verify:**
-
-```bash
-sudo systemctl enable --now horizon
+sudo horizon hooks add deploy --command "deploy.sh" \
+  --config /etc/horizon/settings.json --no-reload
+sudo systemctl start horizon
 systemctl status horizon
-horizon hooks ls --config /etc/horizon/settings.json
 ```
 
 **Manage:**
 
 ```bash
-sudo systemctl reload horizon                    # SIGHUP = reload hooks
-horizon runs ls --config /etc/horizon/settings.json
+sudo systemctl reload horizon        # SIGHUP = reload hooks
+horizon hooks ls --config /etc/horizon/settings.json
+horizon runs ls  --config /etc/horizon/settings.json
 ```
 
-**Upgrade:** re-run the installer (fetches the latest binary), then
-`sudo systemctl restart horizon`. Pin a version with `HORIZON_VERSION=v0.1.0`.
+**Upgrade:** `sudo apt install ./horizon_<newer>.deb` — config in
+`/etc/horizon` is preserved.
+
+**Other distros (no dpkg):** the install script does the same setup with a
+static binary:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/interpretica-io/horizon/main/deploy/install.sh | sudo bash
+```
 
 ---
 

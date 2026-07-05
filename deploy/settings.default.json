@@ -1,0 +1,10 @@
+{
+  "listen": "127.0.0.1:8080",
+  "database_url": "postgres://horizon:horizon@127.0.0.1:5432/horizon",
+  "logs_dir": "/var/lib/horizon/logs",
+  "api_token": "CHANGE-ME",
+  "executor": {
+    "max_concurrent": 4
+  },
+  "hooks_dir": "hooks.d"
+}

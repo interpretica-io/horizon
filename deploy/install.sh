@@ -12,7 +12,7 @@ set -euo pipefail
 
 REPO="${HORIZON_REPO:-interpretica-io/horizon}"
 VERSION="${HORIZON_VERSION:-latest}"
-PREFIX="${PREFIX:-/usr/local/bin}"
+PREFIX="${PREFIX:-/usr/bin}"
 ETC_DIR="${ETC_DIR:-/etc/horizon}"
 
 if [ "$(id -u)" -ne 0 ]; then

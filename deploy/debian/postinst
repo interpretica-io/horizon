@@ -1,0 +1,35 @@
+#!/bin/sh
+# Debian/Ubuntu post-install: create the service user, config/data dirs, and
+# enable (but do not start) the service — it needs settings + a database first.
+set -e
+
+case "$1" in
+  configure)
+    if ! id horizon >/dev/null 2>&1; then
+      adduser --system --group --no-create-home --home /var/lib/horizon horizon
+    fi
+
+    mkdir -p /etc/horizon/hooks.d /etc/horizon/secrets /var/lib/horizon/logs
+    chown -R horizon:horizon /etc/horizon /var/lib/horizon
+    chmod 750 /etc/horizon/secrets
+
+    if [ -d /run/systemd/system ]; then
+      systemctl daemon-reload || true
+      systemctl enable horizon.service || true
+    fi
+
+    cat <<'EOF'
+
+Horizon installed. To finish:
+  1. edit /etc/horizon/settings.json   (set api_token; check database_url)
+  2. create the database, e.g.:
+       sudo -u postgres psql -c "CREATE USER horizon PASSWORD 'horizon';"
+       sudo -u postgres psql -c "CREATE DATABASE horizon OWNER horizon;"
+  3. add hooks:   horizon hooks add deploy --command "deploy.sh" \
+                    --config /etc/horizon/settings.json
+  4. start:       sudo systemctl start horizon
+EOF
+    ;;
+esac
+
+exit 0
