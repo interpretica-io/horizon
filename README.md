@@ -4,7 +4,7 @@ A small self-hosted **webhook runner**: it receives signed HTTP webhooks and run
 shell commands in response, streaming output to per-run logs and (for GitHub
 Apps) reporting status back as Check Runs.
 
-- **Plain hooks** — HMAC-SHA256 verified webhooks that run a command.
+- **Plain hooks** — token- or HMAC-verified webhooks that run a command.
 - **GitHub App hooks** — verify the webhook, create/update a Check Run, run a
   command with an installation token, and report `success`/`failure`/…
 - **`hooks.d/`** — drop one JSON file per hook; reload with **SIGHUP** or the CLI,
@@ -183,7 +183,7 @@ request-body JSON fields (dotted paths) into environment variables:
   "type": "plain",
   "name": "deploy",
   "path": "/hooks/deploy",
-  "secret": "change-me",
+  "token": "change-me",
   "command": ["sh", "-c", "deploy.sh $HORIZON_BRANCH"],
   "env": { "DEPLOY_ENV": "staging" },
   "env_from_body": { "HORIZON_BRANCH": "branch", "HORIZON_PR": "pull_request.number" }
@@ -192,6 +192,17 @@ request-body JSON fields (dotted paths) into environment variables:
 
 The command receives the raw request body on **stdin** and `HORIZON_*` env vars
 (`HORIZON_RUN_ID`, `HORIZON_HOOK`, plus repo/sha/ref/token for GitHub hooks).
+
+**Authentication.** Every plain hook must set at least one of:
+
+- `"token": "..."` — the caller sends `Authorization: Bearer <token>`. Simplest;
+  no signing. Best for scripts and CI.
+- `"secret": "..."` — the caller HMAC-SHA256-signs the body and sends it in
+  `X-Hub-Signature-256` (GitHub-style). Use for GitHub or when the body must be
+  tamper-proof.
+
+Set both to require both. Requests that fail get `401`. (GitHub App hooks always
+use `webhook_secret`.)
 
 GitHub App integration (permissions, events, Check Runs) is set up the same way
 with `"type": "github_app"` — see `hooks.d/horizon-ci.json` for a full example.
@@ -204,9 +215,26 @@ URL and token from `settings.json` (override with `--url` / `--config` / env
 
 ```bash
 # hooks
-horizon hooks ls                     # list configured hooks
+horizon hooks ls                     # list hooks with their URLs
+horizon hooks ls --url https://horizon.example.com   # show public URLs
 horizon hooks validate               # dry-run the merged config
-horizon hooks add ./deploy.json      # copy into hooks.d/ + reload
+
+# add a simple plain hook — prints the URL and a generated bearer token:
+horizon hooks add deploy --command "deploy.sh"
+#   -> url: http://127.0.0.1:8080/hooks/deploy
+#      token: <generated>   (call with: Authorization: Bearer <token>)
+#   --token <T>       set the token explicitly
+#   --secret <S>      use HMAC signing instead of a token (GitHub-style)
+#   --path /hooks/x   --timeout 600
+#   --env KEY=VALUE   --env-from-body HORIZON_BRANCH=branch
+#   --url https://horizon.example.com   (print the public URL)
+# for anything more complex, write the JSON and:
+horizon hooks add --from-file ./hook.json
+
+# then call it:
+curl -X POST -H "Authorization: Bearer <token>" -d '{"branch":"main"}' \
+  http://127.0.0.1:8080/hooks/deploy
+
 horizon hooks rm deploy              # remove fragment + reload
 horizon reload                       # POST /api/reload (re-read hooks.d)
 
