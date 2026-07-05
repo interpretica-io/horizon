@@ -4,14 +4,43 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. v0.1.0). Leave empty to build only."
+        required: false
+        type: string
 
 permissions:
   contents: write
   packages: write
 
 jobs:
+  # Decide the release tag and whether to publish. Publishing happens on a
+  # `v*` tag push, or a manual run where a `tag` input is given.
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      publish: ${{ steps.v.outputs.publish }}
+      tag: ${{ steps.v.outputs.tag }}
+    steps:
+      - id: v
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            TAG="${{ github.ref_name }}"; PUB=true
+          elif [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"; PUB=true
+          else
+            TAG=dev; PUB=false
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "publish=$PUB" >> "$GITHUB_OUTPUT"
+          echo "Resolved tag=$TAG publish=$PUB"
+
   image:
     name: Build & push image (GHCR)
+    needs: prepare
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -27,13 +56,13 @@ jobs:
         with:
           images: ghcr.io/${{ github.repository }}
           tags: |
-            type=semver,pattern={{version}}
-            type=raw,value=latest
+            type=raw,value=${{ needs.prepare.outputs.tag }}
+            type=raw,value=latest,enable=${{ needs.prepare.outputs.publish == 'true' }}
       - uses: docker/build-push-action@v6
         with:
           context: .
           platforms: linux/amd64,linux/arm64
-          push: ${{ github.ref_type == 'tag' }}
+          push: ${{ needs.prepare.outputs.publish == 'true' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
@@ -41,6 +70,7 @@ jobs:
 
   binaries:
     name: Build static binaries
+    needs: prepare
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -57,13 +87,16 @@ jobs:
       - name: Stage artifact
         run: cp target/${{ matrix.target }}/release/horizon horizon-${{ matrix.target }}
       - name: Upload to release
-        if: startsWith(github.ref, 'refs/tags/')
+        if: needs.prepare.outputs.publish == 'true'
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
           files: horizon-${{ matrix.target }}
+          fail_on_unmatched_files: true
 
   deb:
     name: Build .deb (Ubuntu/Debian)
+    needs: prepare
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -73,7 +106,9 @@ jobs:
       - name: Build package
         run: cargo deb
       - name: Upload to release
-        if: startsWith(github.ref, 'refs/tags/')
+        if: needs.prepare.outputs.publish == 'true'
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
           files: target/debian/*.deb
+          fail_on_unmatched_files: true
