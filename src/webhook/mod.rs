@@ -41,6 +41,29 @@ pub fn verify_signature(
     }
 }
 
+/// Check `Authorization: Bearer <token>` against `expected` in constant time.
+pub fn bearer_token_ok(headers: &HeaderMap, expected: &str) -> bool {
+    let provided = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "));
+    match provided {
+        Some(p) => constant_time_eq(p.as_bytes(), expected.as_bytes()),
+        None => false,
+    }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 /// Look up a dotted path (e.g. `pull_request.number`) inside a JSON value.
 fn json_path<'a>(v: &'a serde_json::Value, path: &str) -> Option<&'a serde_json::Value> {
     let mut cur = v;
