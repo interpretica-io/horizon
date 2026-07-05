@@ -52,28 +52,55 @@ pub struct ClientArgs {
     url: Option<String>,
     /// Override the API bearer token (default: settings `api_token`).
     #[arg(long, env = "HORIZON_TOKEN")]
-    token: Option<String>,
+    api_token: Option<String>,
 }
 
 #[derive(Subcommand)]
 pub enum HooksCommand {
-    /// List configured hooks (settings.json + hooks.d).
+    /// List configured hooks with their URLs.
     Ls {
-        #[arg(long, default_value = "settings.json")]
-        config: PathBuf,
+        #[command(flatten)]
+        client: ClientArgs,
     },
     /// Validate the merged config without applying it.
     Validate {
         #[arg(long, default_value = "settings.json")]
         config: PathBuf,
     },
-    /// Copy a hook fragment into hooks.d, then reload.
+    /// Add a hook to hooks.d, then reload.
+    ///
+    /// Simple mode builds a plain hook from flags:
+    ///   horizon hooks add deploy --command "deploy.sh"
+    /// For anything more complex, write the JSON yourself:
+    ///   horizon hooks add --from-file ./hook.json
     Add {
-        /// Path to a hook JSON fragment (single hook or array).
-        file: PathBuf,
-        /// Destination filename stem (default: the hook's `name`).
-        #[arg(long)]
+        /// Hook name (also the fragment filename and default path).
         name: Option<String>,
+        /// Use an existing JSON fragment instead of the flags below.
+        #[arg(long, value_name = "PATH")]
+        from_file: Option<PathBuf>,
+        /// Shell command to run, wrapped in `sh -c` (simple mode).
+        #[arg(long, value_name = "CMD")]
+        command: Option<String>,
+        /// Webhook path (simple mode; default: /hooks/<name>).
+        #[arg(long)]
+        path: Option<String>,
+        /// Shared bearer token (simple mode). This is the default auth; a token
+        /// is generated and printed if neither --token nor --secret is given.
+        #[arg(long)]
+        token: Option<String>,
+        /// HMAC secret instead of a bearer token (GitHub-style signing).
+        #[arg(long)]
+        secret: Option<String>,
+        /// Command timeout in seconds (simple mode).
+        #[arg(long, default_value_t = 60)]
+        timeout: u64,
+        /// Static env var, repeatable: --env KEY=VALUE
+        #[arg(long = "env", value_name = "KEY=VALUE")]
+        env: Vec<String>,
+        /// Map a request-body field to an env var, repeatable: --env-from-body VAR=path
+        #[arg(long = "env-from-body", value_name = "VAR=PATH")]
+        env_from_body: Vec<String>,
         #[command(flatten)]
         client: ClientArgs,
         /// Don't reload the server after adding.
@@ -147,10 +174,34 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Serve { settings } => crate::serve(path_str(&settings)?).await,
         Command::Reload(client) => cmd_reload(&client).await,
         Command::Hooks { command } => match command {
-            HooksCommand::Ls { config } => cmd_hooks_ls(&config),
+            HooksCommand::Ls { client } => cmd_hooks_ls(&client),
             HooksCommand::Validate { config } => cmd_hooks_validate(&config),
-            HooksCommand::Add { file, name, client, no_reload } => {
-                cmd_hooks_add(&file, name, &client, no_reload).await
+            HooksCommand::Add {
+                name,
+                from_file,
+                command,
+                path,
+                token,
+                secret,
+                timeout,
+                env,
+                env_from_body,
+                client,
+                no_reload,
+            } => {
+                let opts = AddOpts {
+                    name,
+                    from_file,
+                    command,
+                    path,
+                    token,
+                    secret,
+                    timeout,
+                    env,
+                    env_from_body,
+                    no_reload,
+                };
+                cmd_hooks_add(opts, &client).await
             }
             HooksCommand::Rm { name, client, no_reload } => {
                 cmd_hooks_rm(&name, &client, no_reload).await
@@ -179,24 +230,45 @@ fn read_settings(path: &Path) -> Option<Settings> {
     serde_json::from_str::<Settings>(&raw).ok()
 }
 
+/// Best-effort base URL: `--url` if given, else derived from settings `listen`.
+/// Returns None only when neither is available.
+fn resolve_base(c: &ClientArgs) -> Option<String> {
+    if let Some(u) = &c.url {
+        return Some(u.trim_end_matches('/').to_string());
+    }
+    let listen = read_settings(&c.config)?.listen;
+    // A wildcard bind address isn't dialable; talk to loopback.
+    let hostport = listen.replace("0.0.0.0", "127.0.0.1");
+    Some(format!("http://{hostport}"))
+}
+
 fn resolve_endpoint(c: &ClientArgs) -> anyhow::Result<Endpoint> {
-    let settings = read_settings(&c.config);
-    let base = match &c.url {
-        Some(u) => u.trim_end_matches('/').to_string(),
-        None => {
-            let listen = settings.as_ref().map(|s| s.listen.clone()).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "cannot determine API URL: pass --url or provide a readable {}",
-                    c.config.display()
-                )
-            })?;
-            // A wildcard bind address isn't dialable; talk to loopback.
-            let hostport = listen.replace("0.0.0.0", "127.0.0.1");
-            format!("http://{hostport}")
-        }
-    };
-    let token = c.token.clone().or_else(|| settings.and_then(|s| s.api_token));
+    let base = resolve_base(c).ok_or_else(|| {
+        anyhow::anyhow!(
+            "cannot determine API URL: pass --url or provide a readable {}",
+            c.config.display()
+        )
+    })?;
+    let token = c
+        .api_token
+        .clone()
+        .or_else(|| read_settings(&c.config).and_then(|s| s.api_token));
     Ok(Endpoint { base, token })
+}
+
+/// Extract the webhook path(s) declared in a fragment (single hook or array).
+fn fragment_paths(raw: &str) -> Vec<String> {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return Vec::new();
+    };
+    let items: Vec<&serde_json::Value> = match val.as_array() {
+        Some(a) => a.iter().collect(),
+        None => vec![&val],
+    };
+    items
+        .iter()
+        .filter_map(|h| h.get("path").and_then(|v| v.as_str()).map(str::to_string))
+        .collect()
 }
 
 fn with_auth(ep: &Endpoint, rb: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
@@ -232,19 +304,25 @@ async fn cmd_reload(c: &ClientArgs) -> anyhow::Result<()> {
 
 // ---- hooks -------------------------------------------------------------------
 
-fn cmd_hooks_ls(config: &Path) -> anyhow::Result<()> {
-    let settings = config::load(path_str(config)?.as_str())?;
+fn cmd_hooks_ls(client: &ClientArgs) -> anyhow::Result<()> {
+    let settings = config::load(path_str(&client.config)?.as_str())?;
     if settings.hooks.is_empty() {
         println!("(no hooks)");
         return Ok(());
     }
-    println!("{:<22} {:<12} {}", "NAME", "TYPE", "PATH");
+    let base = resolve_base(client);
+    let col = if base.is_some() { "URL" } else { "PATH" };
+    println!("{:<22} {:<12} {}", "NAME", "TYPE", col);
     for h in &settings.hooks {
         let ty = match h {
             HookConfig::Plain(_) => "plain",
             HookConfig::GithubApp(_) => "github_app",
         };
-        println!("{:<22} {:<12} {}", h.name(), ty, h.path());
+        let loc = match &base {
+            Some(b) => format!("{b}{}", h.path()),
+            None => h.path().to_string(),
+        };
+        println!("{:<22} {:<12} {}", h.name(), ty, loc);
     }
     Ok(())
 }
@@ -259,36 +337,52 @@ fn cmd_hooks_validate(config: &Path) -> anyhow::Result<()> {
     }
 }
 
-async fn cmd_hooks_add(
-    file: &Path,
+struct AddOpts {
     name: Option<String>,
-    client: &ClientArgs,
+    from_file: Option<PathBuf>,
+    command: Option<String>,
+    path: Option<String>,
+    token: Option<String>,
+    secret: Option<String>,
+    timeout: u64,
+    env: Vec<String>,
+    env_from_body: Vec<String>,
     no_reload: bool,
-) -> anyhow::Result<()> {
+}
+
+/// Auth that `add` generated and should show the user so they can call the hook.
+struct GeneratedAuth {
+    kind: &'static str, // "token" or "secret"
+    value: String,
+}
+
+async fn cmd_hooks_add(opts: AddOpts, client: &ClientArgs) -> anyhow::Result<()> {
     let settings = read_settings(&client.config)
         .with_context(|| format!("read/parse {}", client.config.display()))?;
     let hooks_dir = config::resolve_hooks_dir(&client.config, &settings);
     std::fs::create_dir_all(&hooks_dir)
         .with_context(|| format!("create {}", hooks_dir.display()))?;
 
-    let raw = std::fs::read_to_string(file)
-        .with_context(|| format!("read {}", file.display()))?;
-    let val: serde_json::Value =
-        serde_json::from_str(&raw).with_context(|| format!("parse {}", file.display()))?;
-
-    let stem = if let Some(n) = name {
-        n
-    } else if let Some(n) = val.get("name").and_then(|v| v.as_str()) {
-        n.to_string()
+    // Produce the fragment JSON and the filename stem, from a file or the flags.
+    let (raw, stem, generated) = if let Some(file) = &opts.from_file {
+        let raw = std::fs::read_to_string(file)
+            .with_context(|| format!("read {}", file.display()))?;
+        let val: serde_json::Value =
+            serde_json::from_str(&raw).with_context(|| format!("parse {}", file.display()))?;
+        let stem = opts
+            .name
+            .clone()
+            .or_else(|| val.get("name").and_then(|v| v.as_str()).map(str::to_string))
+            .or_else(|| file.file_stem().and_then(|s| s.to_str()).map(str::to_string))
+            .context("cannot determine fragment name; pass a NAME")?;
+        (raw, stem, None)
     } else {
-        file.file_stem()
-            .and_then(|s| s.to_str())
-            .map(str::to_string)
-            .context("cannot determine fragment name; pass --name")?
+        build_simple_hook(&opts)?
     };
+
     let dest = hooks_dir.join(format!("{stem}.json"));
     if dest.exists() {
-        bail!("{} already exists (use --name or remove it first)", dest.display());
+        bail!("{} already exists (pick another name or remove it first)", dest.display());
     }
     std::fs::write(&dest, raw.as_bytes())
         .with_context(|| format!("write {}", dest.display()))?;
@@ -300,10 +394,96 @@ async fn cmd_hooks_add(
         bail!("config invalid after adding {}, reverted: {e}", dest.display());
     }
     println!("added {}", dest.display());
-    if !no_reload {
+    let base = resolve_base(client);
+    for p in fragment_paths(&raw) {
+        match &base {
+            Some(b) => println!("url: {b}{p}"),
+            None => println!("path: {p}"),
+        }
+    }
+    match &generated {
+        Some(g) if g.kind == "token" => {
+            println!(
+                "token: {v}   (call with header: Authorization: Bearer {v})",
+                v = g.value
+            );
+        }
+        Some(g) => {
+            println!("secret: {}   (HMAC-sign the body: X-Hub-Signature-256)", g.value);
+        }
+        None => {}
+    }
+    if !opts.no_reload {
         cmd_reload(client).await?;
     }
     Ok(())
+}
+
+/// Build a plain-hook fragment from the simple-mode flags. Returns
+/// (json, filename_stem, generated_auth_if_any).
+///
+/// Auth precedence: explicit --secret (HMAC) > explicit --token (bearer) >
+/// a freshly generated bearer token (the default — simplest to call).
+fn build_simple_hook(
+    opts: &AddOpts,
+) -> anyhow::Result<(String, String, Option<GeneratedAuth>)> {
+    let name = opts.name.clone().context(
+        "provide a hook NAME (simple mode), or --from-file for a full JSON fragment",
+    )?;
+    let command = opts.command.clone().context(
+        "simple mode needs --command; for anything more complex use --from-file",
+    )?;
+    let path = opts.path.clone().unwrap_or_else(|| format!("/hooks/{name}"));
+
+    let (auth_field, auth_value, generated) = if let Some(s) = &opts.secret {
+        ("secret", s.clone(), None)
+    } else if let Some(t) = &opts.token {
+        ("token", t.clone(), None)
+    } else {
+        let t = random_hex();
+        ("token", t.clone(), Some(GeneratedAuth { kind: "token", value: t }))
+    };
+
+    let mut hook = serde_json::json!({
+        "type": "plain",
+        "name": name,
+        "path": path,
+        "command": ["sh", "-c", command],
+        "timeout_secs": opts.timeout,
+    });
+    hook[auth_field] = serde_json::Value::String(auth_value);
+    let env = parse_kv(&opts.env).context("--env")?;
+    if !env.is_empty() {
+        hook["env"] = serde_json::Value::Object(env);
+    }
+    let efb = parse_kv(&opts.env_from_body).context("--env-from-body")?;
+    if !efb.is_empty() {
+        hook["env_from_body"] = serde_json::Value::Object(efb);
+    }
+
+    let json = serde_json::to_string_pretty(&hook)? + "\n";
+    Ok((json, name, generated))
+}
+
+/// Parse repeated `KEY=VALUE` flags into a JSON object.
+fn parse_kv(items: &[String]) -> anyhow::Result<serde_json::Map<String, serde_json::Value>> {
+    let mut map = serde_json::Map::new();
+    for item in items {
+        let (k, v) = item
+            .split_once('=')
+            .ok_or_else(|| anyhow::anyhow!("expected KEY=VALUE, got '{item}'"))?;
+        map.insert(k.to_string(), serde_json::Value::String(v.to_string()));
+    }
+    Ok(map)
+}
+
+/// A 64-hex-char random token/secret (two v4 UUIDs; no extra deps).
+fn random_hex() -> String {
+    format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    )
 }
 
 async fn cmd_hooks_rm(name: &str, client: &ClientArgs, no_reload: bool) -> anyhow::Result<()> {
