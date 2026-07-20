@@ -25,8 +25,7 @@ Horizon installed. To finish:
   2. create the database, e.g.:
        sudo -u postgres psql -c "CREATE USER horizon PASSWORD 'horizon';"
        sudo -u postgres psql -c "CREATE DATABASE horizon OWNER horizon;"
-  3. add hooks:   horizon hooks add deploy --command "deploy.sh" \
-                    --config /etc/horizon/settings.json
+  3. add hooks:   horizon hooks add deploy --command "deploy.sh"
   4. start:       sudo systemctl start horizon
 EOF
     ;;

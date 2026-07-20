@@ -22,7 +22,7 @@ pub enum Command {
     /// Run the webhook server (this is the default with no subcommand).
     Serve {
         /// Path to the settings file.
-        #[arg(default_value = "settings.json")]
+        #[arg(default_value_os_t = default_settings_path())]
         settings: PathBuf,
     },
     /// Reload hooks (settings.json + hooks.d) on the running server.
@@ -49,7 +49,7 @@ pub enum Command {
 #[derive(Args, Clone)]
 pub struct ClientArgs {
     /// Settings file to derive the API URL and token from.
-    #[arg(long, default_value = "settings.json")]
+    #[arg(long, default_value_os_t = default_settings_path())]
     config: PathBuf,
     /// Override the API base URL (default: derived from settings `listen`).
     #[arg(long, env = "HORIZON_URL")]
@@ -68,7 +68,7 @@ pub enum HooksCommand {
     },
     /// Validate the merged config without applying it.
     Validate {
-        #[arg(long, default_value = "settings.json")]
+        #[arg(long, default_value_os_t = default_settings_path())]
         config: PathBuf,
     },
     /// Add a hook to hooks.d, then reload.
@@ -170,9 +170,23 @@ enum Action {
     Status,
 }
 
+/// Default settings path: `./settings.json` when present (source/dev layout),
+/// otherwise the packaged `/etc/horizon/settings.json` when that exists.
+fn default_settings_path() -> PathBuf {
+    let local = PathBuf::from("settings.json");
+    if local.exists() {
+        return local;
+    }
+    let system = PathBuf::from("/etc/horizon/settings.json");
+    if system.exists() {
+        return system;
+    }
+    local
+}
+
 pub async fn run(cli: Cli) -> anyhow::Result<()> {
-    match cli.command.unwrap_or(Command::Serve {
-        settings: PathBuf::from("settings.json"),
+    match cli.command.unwrap_or_else(|| Command::Serve {
+        settings: default_settings_path(),
     }) {
         Command::Serve { settings } => crate::serve(path_str(&settings)?).await,
         Command::Reload(client) => cmd_reload(&client).await,

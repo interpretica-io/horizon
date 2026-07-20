@@ -117,18 +117,21 @@ sudo -u postgres psql -c "CREATE DATABASE horizon OWNER horizon;"
 **4. Add a hook and start:**
 
 ```bash
-sudo horizon hooks add deploy --command "deploy.sh" \
-  --config /etc/horizon/settings.json --no-reload
+sudo horizon hooks add deploy --command "deploy.sh" --no-reload
 sudo systemctl start horizon
 systemctl status horizon
 ```
+
+The CLI defaults to `./settings.json` when it exists, falling back to
+`/etc/horizon/settings.json` — so on a packaged install no `--config` is
+needed.
 
 **Manage:**
 
 ```bash
 sudo systemctl reload horizon        # SIGHUP = reload hooks
-horizon hooks ls --config /etc/horizon/settings.json
-horizon runs ls  --config /etc/horizon/settings.json
+horizon hooks ls
+horizon runs ls
 ```
 
 **Upgrade:** `sudo apt install ./horizon_<newer>.deb` — config in
