@@ -3,6 +3,7 @@
   "database_url": "postgres://horizon:horizon@127.0.0.1:5432/horizon",
   "logs_dir": "/var/lib/horizon/logs",
   "api_token": "CHANGE-ME",
+  "run_user": "horizon",
   "executor": {
     "max_concurrent": 4
   },

@@ -35,8 +35,99 @@ pub struct Job {
     pub env: Vec<(String, String)>,
     pub timeout: Duration,
     pub stdin: Vec<u8>,
+    /// OS user to run the command (and on_status callback) as. Switching to a
+    /// different user requires the service to run as root.
+    pub user: Option<String>,
     pub completion: Option<GithubCompletion>,
     pub on_status: Option<OnStatusCallback>,
+}
+
+/// A resolved OS user to drop privileges to before exec.
+#[derive(Clone)]
+struct RunUser {
+    name: String,
+    uid: libc::uid_t,
+    gid: libc::gid_t,
+    home: String,
+}
+
+/// Resolve `name` via the passwd database.
+fn lookup_user(name: &str) -> anyhow::Result<RunUser> {
+    let cname = std::ffi::CString::new(name)?;
+    let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut buf = vec![0u8; 4096];
+    let mut result: *mut libc::passwd = std::ptr::null_mut();
+    loop {
+        let rc = unsafe {
+            libc::getpwnam_r(
+                cname.as_ptr(),
+                &mut pwd,
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        match rc {
+            0 => break,
+            libc::ERANGE => buf.resize(buf.len() * 2, 0),
+            _ => anyhow::bail!(
+                "getpwnam_r({name}): {}",
+                std::io::Error::from_raw_os_error(rc)
+            ),
+        }
+    }
+    if result.is_null() {
+        anyhow::bail!("unknown user '{name}'");
+    }
+    let home = unsafe { std::ffi::CStr::from_ptr(pwd.pw_dir) }
+        .to_string_lossy()
+        .into_owned();
+    Ok(RunUser {
+        name: name.to_string(),
+        uid: pwd.pw_uid,
+        gid: pwd.pw_gid,
+        home,
+    })
+}
+
+/// Make `command` run as `user`: set HOME/USER/LOGNAME and, when we are root,
+/// drop supplementary groups, gid, and uid in the child before exec. When not
+/// root, only allow a no-op switch to ourselves.
+fn apply_run_user(command: &mut Command, user: &str) -> anyhow::Result<()> {
+    let u = lookup_user(user)?;
+    let euid = unsafe { libc::geteuid() };
+    if euid != 0 && u.uid != euid {
+        anyhow::bail!(
+            "hook wants user '{}' (uid {}) but the service runs as uid {} (not root)",
+            u.name,
+            u.uid,
+            euid
+        );
+    }
+    command.env("HOME", &u.home);
+    command.env("USER", &u.name);
+    command.env("LOGNAME", &u.name);
+    if euid == 0 {
+        let cname = std::ffi::CString::new(u.name.as_str())?;
+        let (uid, gid) = (u.uid, u.gid);
+        // initgroups/setgid must precede setuid, so do all three ourselves in
+        // pre_exec rather than via CommandExt::uid/gid.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::initgroups(cname.as_ptr(), gid as _) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::setgid(gid) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::setuid(uid) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -197,6 +288,25 @@ async fn run_job(
 
     let mut command = Command::new(&job.command[0]);
     command.args(&job.command[1..]);
+    // User env first so hook-configured vars can still override HOME etc.
+    if let Some(user) = &job.user {
+        if let Err(e) = apply_run_user(&mut command, user) {
+            error!(%run_id, error=%e, "run user setup failed");
+            finalize(
+                &pool,
+                &checks,
+                &job,
+                run_id,
+                RunStatus::Error,
+                None,
+                Some(&format!("run as user: {e}")),
+                "",
+            )
+            .await;
+            cancels.remove(&run_id);
+            return;
+        }
+    }
     for (k, v) in &job.env {
         command.env(k, v);
     }
@@ -356,7 +466,16 @@ async fn finalize(
         }
     }
     if let Some(cb) = &job.on_status {
-        fire_on_status(cb, &job.env, run_id, status, exit_code, error).await;
+        fire_on_status(
+            cb,
+            &job.env,
+            job.user.as_deref(),
+            run_id,
+            status,
+            exit_code,
+            error,
+        )
+        .await;
     }
     info!(%run_id, status=%status.as_str(), "run finalized");
 }
@@ -364,6 +483,7 @@ async fn finalize(
 async fn fire_on_status(
     cb: &OnStatusCallback,
     base_env: &[(String, String)],
+    user: Option<&str>,
     run_id: Uuid,
     status: RunStatus,
     exit_code: Option<i32>,
@@ -371,6 +491,12 @@ async fn fire_on_status(
 ) {
     let mut command = Command::new(&cb.command[0]);
     command.args(&cb.command[1..]);
+    if let Some(user) = user {
+        if let Err(e) = apply_run_user(&mut command, user) {
+            warn!(%run_id, error=%e, "on_status run user setup failed");
+            return;
+        }
+    }
     for (k, v) in base_env {
         command.env(k, v);
     }
@@ -406,6 +532,33 @@ async fn fire_on_status(
             let _ = child.wait().await;
             warn!(%run_id, "on_status callback timed out");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lookup_user_resolves_root() {
+        let u = lookup_user("root").unwrap();
+        assert_eq!(u.uid, 0);
+        assert!(!u.home.is_empty());
+    }
+
+    #[test]
+    fn lookup_user_unknown_errors() {
+        assert!(lookup_user("horizon-no-such-user").is_err());
+    }
+
+    #[test]
+    fn non_root_cannot_switch_users() {
+        if unsafe { libc::geteuid() } == 0 {
+            return; // switching is legitimately allowed for root
+        }
+        let mut cmd = Command::new("true");
+        let err = apply_run_user(&mut cmd, "root").unwrap_err();
+        assert!(err.to_string().contains("not root"), "{err}");
     }
 }
 

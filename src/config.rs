@@ -21,6 +21,11 @@ pub struct Settings {
     pub hooks_dir: Option<PathBuf>,
     #[serde(default)]
     pub api_token: Option<String>,
+    /// Default OS user to run hook commands as, for hooks that don't set their
+    /// own `user`. Switching users requires the service to run as root; unset
+    /// means commands run as the service user itself.
+    #[serde(default)]
+    pub run_user: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -74,6 +79,10 @@ pub struct PlainHook {
     #[serde(default = "default_sig_header")]
     pub signature_header: String,
     pub command: Vec<String>,
+    /// Run the command as this OS user (overrides the global `run_user`;
+    /// requires the service to run as root).
+    #[serde(default)]
+    pub user: Option<String>,
     #[serde(default = "default_timeout")]
     pub timeout_secs: u64,
     #[serde(default)]
@@ -94,6 +103,10 @@ pub struct GithubAppHook {
     pub private_key_path: PathBuf,
     pub webhook_secret: String,
     pub command: Vec<String>,
+    /// Run the command as this OS user (overrides the global `run_user`;
+    /// requires the service to run as root).
+    #[serde(default)]
+    pub user: Option<String>,
     #[serde(default = "default_gh_timeout")]
     pub command_timeout_secs: u64,
     #[serde(default = "default_check_name")]
@@ -148,6 +161,19 @@ pub fn load(path: &str) -> anyhow::Result<Settings> {
     let hooks_dir = resolve_hooks_dir(std::path::Path::new(path), &settings);
     let fragments = load_hook_dir(&hooks_dir)?;
     settings.hooks.extend(fragments);
+
+    // Hooks without their own `user` inherit the global default.
+    if let Some(default_user) = settings.run_user.clone() {
+        for hook in &mut settings.hooks {
+            let user = match hook {
+                HookConfig::Plain(p) => &mut p.user,
+                HookConfig::GithubApp(g) => &mut g.user,
+            };
+            if user.is_none() {
+                *user = Some(default_user.clone());
+            }
+        }
+    }
 
     settings.validate()?;
     Ok(settings)

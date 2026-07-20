@@ -96,6 +96,10 @@ pub enum HooksCommand {
         /// HMAC secret instead of a bearer token (GitHub-style signing).
         #[arg(long)]
         secret: Option<String>,
+        /// OS user to run the command as (simple mode; requires the service
+        /// to run as root).
+        #[arg(long)]
+        user: Option<String>,
         /// Command timeout in seconds (simple mode).
         #[arg(long, default_value_t = 60)]
         timeout: u64,
@@ -200,6 +204,7 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
                 path,
                 token,
                 secret,
+                user,
                 timeout,
                 env,
                 env_from_body,
@@ -213,6 +218,7 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
                     path,
                     token,
                     secret,
+                    user,
                     timeout,
                     env,
                     env_from_body,
@@ -363,6 +369,7 @@ struct AddOpts {
     path: Option<String>,
     token: Option<String>,
     secret: Option<String>,
+    user: Option<String>,
     timeout: u64,
     env: Vec<String>,
     env_from_body: Vec<String>,
@@ -493,6 +500,9 @@ fn build_simple_hook(opts: &AddOpts) -> anyhow::Result<(String, String, Option<G
         "timeout_secs": opts.timeout,
     });
     hook[auth_field] = serde_json::Value::String(auth_value);
+    if let Some(user) = &opts.user {
+        hook["user"] = serde_json::Value::String(user.clone());
+    }
     let env = parse_kv(&opts.env).context("--env")?;
     if !env.is_empty() {
         hook["env"] = serde_json::Value::Object(env);

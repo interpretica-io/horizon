@@ -273,6 +273,7 @@ async fn enqueue_run(
             env,
             timeout: Duration::from_secs(cfg.command_timeout_secs),
             stdin: body.to_vec(),
+            user: cfg.user.clone(),
             completion: Some(GithubCompletion {
                 app_id: cfg.app_id,
                 installation_id: intent.installation_id,

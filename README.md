@@ -197,6 +197,15 @@ request-body JSON fields (dotted paths) into environment variables:
 The command receives the raw request body on **stdin** and `HORIZON_*` env vars
 (`HORIZON_RUN_ID`, `HORIZON_HOOK`, plus repo/sha/ref/token for GitHub hooks).
 
+**Run user.** When the service runs as **root**, each hook command can drop to
+an unprivileged OS user: set `"user": "..."` on the hook, or the global
+`"run_user": "..."` in `settings.json` as the default for hooks that don't set
+their own. The child gets that user's uid/gid/supplementary groups and
+`HOME`/`USER`/`LOGNAME`. The `.deb` runs the service as root with
+`"run_user": "horizon"`, so nothing runs as root unless a hook explicitly says
+`"user": "root"`. If the service is *not* root, a hook naming any other user
+fails at run time (naming the service's own user is a no-op).
+
 **Authentication.** Every plain hook must set at least one of:
 
 - `"token": "..."` — the caller sends `Authorization: Bearer <token>`. Simplest;

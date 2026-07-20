@@ -93,6 +93,7 @@ pub async fn handle(state: PlainState, headers: HeaderMap, body: Bytes) -> Respo
         env,
         timeout: Duration::from_secs(state.cfg.timeout_secs),
         stdin: body.to_vec(),
+        user: state.cfg.user.clone(),
         completion: None,
         on_status,
     };

@@ -744,6 +744,7 @@ dependencies = [
  "hex",
  "hmac",
  "jsonwebtoken",
+ "libc",
  "reqwest",
  "serde",
  "serde_json",
