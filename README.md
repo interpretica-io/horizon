@@ -111,8 +111,11 @@ sudo -u postgres psql -c "CREATE USER horizon PASSWORD 'horizon';"
 sudo -u postgres psql -c "CREATE DATABASE horizon OWNER horizon;"
 ```
 
-**3. Configure:** edit `/etc/horizon/settings.json` (set `api_token`; check
-`database_url`).
+**3. Configure (usually nothing to do):** the install generated
+`/etc/horizon/settings.json` with a random `api_token` and
+`"run_user": "horizon"`. Everything else defaults sensibly; only set
+`"database_url"` there if Postgres isn't local (see
+[Configuration](#configuration)).
 
 **4. Add a hook and start:**
 
@@ -165,18 +168,34 @@ export DATABASE_URL=postgres://horizon:horizon@127.0.0.1:5432/horizon
 
 ## Configuration
 
-`settings.json` holds global settings; hooks live as fragments in `hooks.d/`:
+`settings.json` holds global settings; hooks live as fragments in `hooks.d/`.
+Every field has a default, so a minimal file (what a packaged install
+generates) is just:
 
 ```json
 {
-  "listen": "0.0.0.0:8080",
-  "database_url": "postgres://horizon:horizon@postgres:5432/horizon",
-  "logs_dir": "/app/logs",
-  "api_token": "CHANGE-ME",
+  "api_token": "generated-at-install",
+  "run_user": "horizon"
+}
+```
+
+The full set, with defaults:
+
+```json
+{
+  "listen": "127.0.0.1:8080",
+  "database_url": "postgres://horizon:horizon@127.0.0.1:5432/horizon",
+  "logs_dir": "./logs",
+  "api_token": null,
+  "run_user": null,
   "executor": { "max_concurrent": 4 },
   "hooks_dir": "hooks.d"
 }
 ```
+
+Relative `hooks_dir` resolves against the settings file's directory; relative
+`logs_dir` against the working directory (the systemd unit runs in
+`/var/lib/horizon`, so logs land in `/var/lib/horizon/logs`).
 
 Each `hooks.d/*.json` file is one hook object or an array of them, loaded in
 filename order. `env` injects static environment variables; `env_from_body` maps

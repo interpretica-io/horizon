@@ -1,5 +1,5 @@
 #!/bin/sh
-# Disable on remove; drop data (but not the packaged config) on purge.
+# Disable on remove; drop data and the generated config on purge.
 set -e
 
 case "$1" in
@@ -11,7 +11,7 @@ case "$1" in
     ;;
   purge)
     rm -rf /var/lib/horizon
-    rm -rf /etc/horizon/hooks.d /etc/horizon/secrets
+    rm -rf /etc/horizon
     if id horizon >/dev/null 2>&1; then
       deluser --system horizon >/dev/null 2>&1 || true
     fi

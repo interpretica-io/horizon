@@ -10,6 +10,20 @@ case "$1" in
     fi
 
     mkdir -p /etc/horizon/hooks.d /etc/horizon/secrets /var/lib/horizon/logs
+
+    # First install: minimal config with a random API token. Everything else
+    # (listen, database_url, logs_dir, hooks_dir) has a built-in default.
+    if [ ! -f /etc/horizon/settings.json ]; then
+      token="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+      cat > /etc/horizon/settings.json <<EOF
+{
+  "api_token": "${token}",
+  "run_user": "horizon"
+}
+EOF
+      chmod 640 /etc/horizon/settings.json
+    fi
+
     chown -R horizon:horizon /etc/horizon /var/lib/horizon
     chmod 750 /etc/horizon/secrets
 
@@ -20,13 +34,14 @@ case "$1" in
 
     cat <<'EOF'
 
-Horizon installed. To finish:
-  1. edit /etc/horizon/settings.json   (set api_token; check database_url)
-  2. create the database, e.g.:
+Horizon installed. An API token was generated into /etc/horizon/settings.json.
+To finish:
+  1. create the database, e.g.:
        sudo -u postgres psql -c "CREATE USER horizon PASSWORD 'horizon';"
        sudo -u postgres psql -c "CREATE DATABASE horizon OWNER horizon;"
-  3. add hooks:   horizon hooks add deploy --command "deploy.sh"
-  4. start:       sudo systemctl start horizon
+     (a non-default location goes into "database_url" in settings.json)
+  2. add hooks:   horizon hooks add deploy --command "deploy.sh"
+  3. start:       sudo systemctl start horizon
 EOF
     ;;
 esac

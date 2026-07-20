@@ -9,7 +9,7 @@ Type=simple
 # Runs as root so hook commands can drop privileges to their configured
 # `user` (or the global `run_user` — the packaged settings.json sets
 # "horizon", so hooks never run as root unless explicitly configured to).
-WorkingDirectory=/etc/horizon
+WorkingDirectory=/var/lib/horizon
 ExecStart=/usr/bin/horizon serve /etc/horizon/settings.json
 # `horizon reload` / systemctl reload -> SIGHUP -> re-read settings.json + hooks.d
 ExecReload=/bin/kill -HUP $MAINPID
@@ -17,9 +17,9 @@ Restart=on-failure
 RestartSec=2
 
 Environment=RUST_LOG=info
-# Horizon requires PostgreSQL. Point this at your database (or set it in an
-# override: systemctl edit horizon).
-Environment=DATABASE_URL=postgres://horizon:horizon@127.0.0.1:5432/horizon
+# Horizon requires PostgreSQL. The default database_url points at a local
+# `horizon` database; set "database_url" in settings.json (or a DATABASE_URL
+# override via systemctl edit horizon) for anything else.
 
 # Hardening. ProtectHome stays off so hooks can run in user home directories.
 NoNewPrivileges=true

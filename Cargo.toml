@@ -46,11 +46,11 @@ section = "utils"
 priority = "optional"
 depends = "$auto"
 recommends = "postgresql"
-conf-files = ["/etc/horizon/settings.json"]
 maintainer-scripts = "deploy/debian/"
+# settings.json is not shipped: postinst generates a minimal one with a random
+# api_token on first install (and leaves an existing one alone on upgrade).
 assets = [
     ["target/release/horizon", "usr/bin/", "755"],
     ["deploy/horizon.service", "lib/systemd/system/horizon.service", "644"],
-    ["deploy/settings.default.json", "etc/horizon/settings.json", "644"],
     ["README.md", "usr/share/doc/horizon/README.md", "644"],
 ]

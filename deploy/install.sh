@@ -51,18 +51,18 @@ mkdir -p /var/lib/horizon/logs
 chown -R horizon:horizon /var/lib/horizon
 chmod 750 "${ETC_DIR}/secrets"
 
+# Minimal config with a random API token; everything else (listen,
+# database_url, logs_dir, hooks_dir) has a built-in default.
 if [ ! -f "${ETC_DIR}/settings.json" ]; then
-  cat > "${ETC_DIR}/settings.json" <<'JSON'
+  token="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+  cat > "${ETC_DIR}/settings.json" <<JSON
 {
-  "listen": "127.0.0.1:8080",
-  "database_url": "postgres://horizon:horizon@127.0.0.1:5432/horizon",
-  "logs_dir": "/var/lib/horizon/logs",
-  "api_token": "CHANGE-ME",
-  "executor": { "max_concurrent": 4 },
-  "hooks_dir": "hooks.d"
+  "api_token": "${token}",
+  "run_user": "horizon"
 }
 JSON
-  echo ">> wrote default ${ETC_DIR}/settings.json (edit it!)"
+  chmod 640 "${ETC_DIR}/settings.json"
+  echo ">> wrote ${ETC_DIR}/settings.json with a generated api_token"
 fi
 chown -R horizon:horizon "${ETC_DIR}"
 
@@ -73,11 +73,13 @@ systemctl daemon-reload
 
 cat <<EOF
 
-Horizon installed. Next steps:
-  1. edit ${ETC_DIR}/settings.json  (set api_token, database_url)
-  2. ensure PostgreSQL is reachable at DATABASE_URL
-  3. drop hook fragments into ${ETC_DIR}/hooks.d/
-  4. systemctl enable --now horizon
+Horizon installed. An API token was generated into ${ETC_DIR}/settings.json.
+Next steps:
+  1. ensure PostgreSQL is reachable (default:
+     postgres://horizon:horizon@127.0.0.1:5432/horizon — override with
+     "database_url" in settings.json)
+  2. drop hook fragments into ${ETC_DIR}/hooks.d/
+  3. systemctl enable --now horizon
   5. horizon hooks ls --config ${ETC_DIR}/settings.json
 
 Manage with:
