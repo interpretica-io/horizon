@@ -6,6 +6,7 @@ use std::path::PathBuf;
 pub struct Settings {
     #[serde(default = "default_listen")]
     pub listen: String,
+    #[serde(default = "default_database_url")]
     pub database_url: String,
     #[serde(default = "default_logs_dir")]
     pub logs_dir: PathBuf,
@@ -130,6 +131,9 @@ pub struct OnStatus {
 
 fn default_listen() -> String {
     "127.0.0.1:8080".to_string()
+}
+fn default_database_url() -> String {
+    "postgres://horizon:horizon@127.0.0.1:5432/horizon".to_string()
 }
 fn default_logs_dir() -> PathBuf {
     PathBuf::from("./logs")
@@ -262,6 +266,25 @@ mod tests {
         assert_eq!(names, ["a", "c", "b"]);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn minimal_settings_parse_with_defaults() {
+        let s: Settings =
+            serde_json::from_str(r#"{"api_token":"t","run_user":"horizon"}"#).unwrap();
+        assert_eq!(s.listen, "127.0.0.1:8080");
+        assert_eq!(
+            s.database_url,
+            "postgres://horizon:horizon@127.0.0.1:5432/horizon"
+        );
+        assert_eq!(s.logs_dir, PathBuf::from("./logs"));
+        assert_eq!(s.executor.max_concurrent, 4);
+        assert_eq!(s.run_user.as_deref(), Some("horizon"));
+
+        // A completely empty file is also valid at the settings level.
+        let empty: Settings = serde_json::from_str("{}").unwrap();
+        assert!(empty.api_token.is_none());
+        assert!(empty.run_user.is_none());
     }
 
     #[test]
