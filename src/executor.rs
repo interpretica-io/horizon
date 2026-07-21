@@ -31,6 +31,7 @@ pub struct OnStatusCallback {
 
 pub struct Job {
     pub run_id: Uuid,
+    pub hook: String,
     pub command: Vec<String>,
     pub env: Vec<(String, String)>,
     pub timeout: Duration,
@@ -38,6 +39,9 @@ pub struct Job {
     /// OS user to run the command (and on_status callback) as. Switching to a
     /// different user requires the service to run as root.
     pub user: Option<String>,
+    /// Serialize with other runs of the same hook: wait until the previous
+    /// run finishes before starting.
+    pub exclusive: bool,
     pub completion: Option<GithubCompletion>,
     pub on_status: Option<OnStatusCallback>,
 }
@@ -136,6 +140,7 @@ pub struct Executor {
     cancels: Arc<DashMap<Uuid, Arc<Notify>>>,
     tracker: TaskTracker,
     shutdown_tx: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+    semaphore: Arc<Semaphore>,
 }
 
 impl Executor {
@@ -150,9 +155,13 @@ impl Executor {
         let semaphore = Arc::new(Semaphore::new(max_concurrent));
         let tracker = TaskTracker::new();
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+        // Per-hook serialization locks for `exclusive` hooks. Never shrinks,
+        // but is bounded by the number of configured hooks.
+        let locks: Arc<DashMap<String, Arc<tokio::sync::Mutex<()>>>> = Arc::new(DashMap::new());
 
         let cancels_disp = cancels.clone();
         let tracker_disp = tracker.clone();
+        let semaphore_disp = semaphore.clone();
         tracker.spawn(async move {
             loop {
                 tokio::select! {
@@ -162,12 +171,24 @@ impl Executor {
                     }
                     maybe = rx.recv() => {
                         let Some(job) = maybe else { break; };
-                        let Ok(permit) = semaphore.clone().acquire_owned().await else { break; };
                         let pool = pool.clone();
                         let logs_dir = logs_dir.clone();
                         let checks = checks.clone();
                         let cancels = cancels_disp.clone();
+                        let semaphore = semaphore_disp.clone();
+                        // The hook lock is taken before a concurrency permit so
+                        // waiting exclusive runs don't starve other hooks.
+                        let lock = job
+                            .exclusive
+                            .then(|| locks.entry(job.hook.clone()).or_default().clone());
                         tracker_disp.spawn(async move {
+                            let _serial = match lock {
+                                Some(m) => Some(m.lock_owned().await),
+                                None => None,
+                            };
+                            // Errors only when closed by shutdown: drop the job,
+                            // the DB drain marks it accordingly.
+                            let Ok(permit) = semaphore.acquire_owned().await else { return; };
                             let _permit = permit;
                             run_job(job, pool, logs_dir, cancels, checks).await;
                         });
@@ -181,6 +202,7 @@ impl Executor {
             cancels,
             tracker,
             shutdown_tx: Arc::new(Mutex::new(Some(shutdown_tx))),
+            semaphore,
         }
     }
 
@@ -202,6 +224,9 @@ impl Executor {
         if let Some(tx) = self.shutdown_tx.lock().unwrap().take() {
             let _ = tx.send(());
         }
+        // Wake tasks still waiting for a permit (or an exclusive lock) so they
+        // exit instead of starting new work.
+        self.semaphore.close();
         for entry in self.cancels.iter() {
             entry.value().notify_one();
         }
@@ -288,6 +313,10 @@ async fn run_job(
 
     let mut command = Command::new(&job.command[0]);
     command.args(&job.command[1..]);
+    // Own process group, so cancel/timeout can kill the whole tree — killing
+    // just the direct child leaves grandchildren running and holding the
+    // stdout/stderr pipes open.
+    command.process_group(0);
     // User env first so hook-configured vars can still override HOME etc.
     if let Some(user) = &job.user {
         if let Err(e) = apply_run_user(&mut command, user) {
@@ -355,6 +384,7 @@ async fn run_job(
     };
 
     if !matches!(result, Outcome::Exited(_)) {
+        kill_process_group(&child);
         let _ = child.kill().await;
         let _ = child.wait().await;
     }
@@ -398,6 +428,16 @@ async fn run_job(
     )
     .await;
     cancels.remove(&run_id);
+}
+
+/// SIGKILL the child's whole process group (it is its own group leader via
+/// `process_group(0)`).
+fn kill_process_group(child: &tokio::process::Child) {
+    if let Some(pid) = child.id() {
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGKILL);
+        }
+    }
 }
 
 async fn tee<R: tokio::io::AsyncRead + Unpin>(

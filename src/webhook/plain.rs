@@ -89,11 +89,13 @@ pub async fn handle(state: PlainState, headers: HeaderMap, body: Bytes) -> Respo
 
     let job = Job {
         run_id,
+        hook: state.cfg.name.clone(),
         command: state.cfg.command.clone(),
         env,
         timeout: Duration::from_secs(state.cfg.timeout_secs),
         stdin: body.to_vec(),
         user: state.cfg.user.clone(),
+        exclusive: state.cfg.exclusive,
         completion: None,
         on_status,
     };

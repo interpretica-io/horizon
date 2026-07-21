@@ -269,11 +269,13 @@ async fn enqueue_run(
         .executor
         .submit(Job {
             run_id,
+            hook: cfg.name.clone(),
             command: cfg.command.clone(),
             env,
             timeout: Duration::from_secs(cfg.command_timeout_secs),
             stdin: body.to_vec(),
             user: cfg.user.clone(),
+            exclusive: cfg.exclusive,
             completion: Some(GithubCompletion {
                 app_id: cfg.app_id,
                 installation_id: intent.installation_id,

@@ -7,11 +7,13 @@ use axum::Json;
 use serde::Deserialize;
 use uuid::Uuid;
 
+use crate::executor::Executor;
 use crate::store::{self, Run};
 
 #[derive(Clone)]
 pub struct ApiState {
     pub pool: sqlx::PgPool,
+    pub executor: Executor,
 }
 
 #[derive(Deserialize)]
@@ -43,6 +45,31 @@ pub async fn get_run(
         Some(run) => Ok(Json(run)),
         None => Err((StatusCode::NOT_FOUND, "not found\n").into_response()),
     }
+}
+
+/// `POST /api/runs/:id/stop` — cancel a queued run or kill a running one.
+pub async fn stop_run(
+    State(state): State<Arc<ApiState>>,
+    Path(id): Path<Uuid>,
+) -> Result<Response, Response> {
+    let run = match store::get_run(&state.pool, id).await.map_err(internal)? {
+        Some(r) => r,
+        None => return Err((StatusCode::NOT_FOUND, "not found\n").into_response()),
+    };
+    // Mark the row first so a queued run is never picked up, then wake the
+    // in-flight task (a no-op for runs that never started).
+    let stopped = store::cancel_run(&state.pool, id, "stopped via API")
+        .await
+        .map_err(internal)?;
+    if !stopped {
+        return Err((
+            StatusCode::CONFLICT,
+            format!("run already finished ({})\n", run.status),
+        )
+            .into_response());
+    }
+    state.executor.cancel(id);
+    Ok((StatusCode::OK, "stopping\n").into_response())
 }
 
 #[derive(Deserialize)]

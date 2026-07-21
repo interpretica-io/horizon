@@ -230,6 +230,12 @@ their own. The child gets that user's uid/gid/supplementary groups and
 `"user": "root"`. If the service is *not* root, a hook naming any other user
 fails at run time (naming the service's own user is a no-op).
 
+**Exclusive runs.** With `"exclusive": true` on a hook, its runs are
+serialized: a newly triggered run stays `queued` until the previous one
+finishes, then starts. Runs of different hooks are unaffected (the global
+`executor.max_concurrent` still applies). A queued exclusive run can be
+dropped with `horizon runs stop <id>` before it ever starts.
+
 **Authentication.** Every plain hook must set at least one of:
 
 - `"token": "..."` — the caller sends `Authorization: Bearer <token>`. Simplest;
@@ -262,6 +268,8 @@ horizon hooks add deploy --command "deploy.sh"
 #      token: <generated>   (call with: Authorization: Bearer <token>)
 #   --token <T>       set the token explicitly
 #   --secret <S>      use HMAC signing instead of a token (GitHub-style)
+#   --user <U>        run the command as this OS user (needs root service)
+#   --exclusive       serialize runs: a new run waits for the previous one
 #   --path /hooks/x   --timeout 600
 #   --env KEY=VALUE   --env-from-body HORIZON_BRANCH=branch
 #   --url https://horizon.example.com   (print the public URL)
@@ -279,6 +287,7 @@ horizon reload                       # POST /api/reload (re-read hooks.d)
 horizon runs ls --limit 20
 horizon runs show <run-id>
 horizon runs logs <run-id> --tail 4096
+horizon runs stop <run-id>           # cancel a queued / kill a running run
 
 # service
 horizon up | down | status           # docker compose, or --systemd
@@ -293,6 +302,7 @@ Under `/api` (Bearer `api_token`):
 | GET  | `/api/runs?limit=N`         | recent runs |
 | GET  | `/api/runs/:id`             | one run |
 | GET  | `/api/runs/:id/logs?tail=N` | log tail (bytes) |
+| POST | `/api/runs/:id/stop`        | cancel a queued / kill a running run |
 | POST | `/api/reload`               | reload hooks |
 
 Webhooks are served at each hook's configured `path` (POST only).

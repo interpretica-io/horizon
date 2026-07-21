@@ -130,7 +130,10 @@ pub(crate) async fn serve(settings_path: String) -> anyhow::Result<()> {
         });
     }
 
-    let api_state = Arc::new(api::ApiState { pool: pool.clone() });
+    let api_state = Arc::new(api::ApiState {
+        pool: pool.clone(),
+        executor: executor.clone(),
+    });
     let api_token = settings.api_token.clone().map(Arc::new);
     if api_token.is_none() {
         warn!("api_token not set in settings — /api/* endpoints are unauthenticated");
@@ -139,6 +142,7 @@ pub(crate) async fn serve(settings_path: String) -> anyhow::Result<()> {
         .route("/runs", get(api::list_runs))
         .route("/runs/:id", get(api::get_run))
         .route("/runs/:id/logs", get(api::get_run_logs))
+        .route("/runs/:id/stop", post(api::stop_run))
         .with_state(api_state);
     let reload_router = Router::new()
         .route("/reload", post(admin_reload))

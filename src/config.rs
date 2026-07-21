@@ -84,6 +84,10 @@ pub struct PlainHook {
     /// requires the service to run as root).
     #[serde(default)]
     pub user: Option<String>,
+    /// Serialize runs of this hook: a new run waits until the previous one
+    /// finishes instead of executing concurrently.
+    #[serde(default)]
+    pub exclusive: bool,
     #[serde(default = "default_timeout")]
     pub timeout_secs: u64,
     #[serde(default)]
@@ -108,6 +112,10 @@ pub struct GithubAppHook {
     /// requires the service to run as root).
     #[serde(default)]
     pub user: Option<String>,
+    /// Serialize runs of this hook: a new run waits until the previous one
+    /// finishes instead of executing concurrently.
+    #[serde(default)]
+    pub exclusive: bool,
     #[serde(default = "default_gh_timeout")]
     pub command_timeout_secs: u64,
     #[serde(default = "default_check_name")]

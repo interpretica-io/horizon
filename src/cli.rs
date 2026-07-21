@@ -100,6 +100,10 @@ pub enum HooksCommand {
         /// to run as root).
         #[arg(long)]
         user: Option<String>,
+        /// Serialize runs: a new run waits for the previous one to finish
+        /// (simple mode).
+        #[arg(long)]
+        exclusive: bool,
         /// Command timeout in seconds (simple mode).
         #[arg(long, default_value_t = 60)]
         timeout: u64,
@@ -138,6 +142,13 @@ pub enum RunsCommand {
     },
     /// Show a single run as JSON.
     Show {
+        id: String,
+        #[command(flatten)]
+        client: ClientArgs,
+    },
+    /// Stop a queued or running run.
+    #[command(alias = "cancel")]
+    Stop {
         id: String,
         #[command(flatten)]
         client: ClientArgs,
@@ -205,6 +216,7 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
                 token,
                 secret,
                 user,
+                exclusive,
                 timeout,
                 env,
                 env_from_body,
@@ -219,6 +231,7 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
                     token,
                     secret,
                     user,
+                    exclusive,
                     timeout,
                     env,
                     env_from_body,
@@ -235,6 +248,7 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Runs { command } => match command {
             RunsCommand::Ls { client, limit } => cmd_runs_ls(&client, limit).await,
             RunsCommand::Show { id, client } => cmd_runs_show(&id, &client).await,
+            RunsCommand::Stop { id, client } => cmd_runs_stop(&id, &client).await,
             RunsCommand::Logs { id, client, tail } => cmd_runs_logs(&id, &client, tail).await,
         },
         Command::Up(s) => cmd_service(&s, Action::Up),
@@ -370,6 +384,7 @@ struct AddOpts {
     token: Option<String>,
     secret: Option<String>,
     user: Option<String>,
+    exclusive: bool,
     timeout: u64,
     env: Vec<String>,
     env_from_body: Vec<String>,
@@ -502,6 +517,9 @@ fn build_simple_hook(opts: &AddOpts) -> anyhow::Result<(String, String, Option<G
     hook[auth_field] = serde_json::Value::String(auth_value);
     if let Some(user) = &opts.user {
         hook["user"] = serde_json::Value::String(user.clone());
+    }
+    if opts.exclusive {
+        hook["exclusive"] = serde_json::Value::Bool(true);
     }
     let env = parse_kv(&opts.env).context("--env")?;
     if !env.is_empty() {
@@ -649,6 +667,18 @@ async fn cmd_runs_show(id: &str, client: &ClientArgs) -> anyhow::Result<()> {
     let resp = check_status(resp).await?;
     let v: serde_json::Value = resp.json().await?;
     println!("{}", serde_json::to_string_pretty(&v)?);
+    Ok(())
+}
+
+async fn cmd_runs_stop(id: &str, client: &ClientArgs) -> anyhow::Result<()> {
+    let ep = resolve_endpoint(client)?;
+    let http = reqwest::Client::new();
+    let resp = with_auth(&ep, http.post(format!("{}/api/runs/{}/stop", ep.base, id)))
+        .send()
+        .await
+        .with_context(|| format!("POST {}/api/runs/{}/stop", ep.base, id))?;
+    let resp = check_status(resp).await?;
+    print!("{}", resp.text().await.unwrap_or_default());
     Ok(())
 }
 
