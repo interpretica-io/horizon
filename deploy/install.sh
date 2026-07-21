@@ -96,6 +96,13 @@ curl -fsSL "https://raw.githubusercontent.com/${REPO}/main/deploy/horizon.servic
   -o /etc/systemd/system/horizon.service
 systemctl daemon-reload
 
+# Stage the nginx site config when nginx is present (never enabled here).
+if [ -d /etc/nginx/sites-available ] && [ ! -e /etc/nginx/sites-available/horizon ]; then
+  curl -fsSL "https://raw.githubusercontent.com/${REPO}/main/deploy/nginx-horizon.conf" \
+    -o /etc/nginx/sites-available/horizon
+  echo ">> staged /etc/nginx/sites-available/horizon (set server_name, then enable)"
+fi
+
 cat <<EOF
 
 Horizon installed. An API token was generated into ${ETC_DIR}/settings.json.

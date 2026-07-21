@@ -37,6 +37,20 @@ pub enum Command {
         #[command(subcommand)]
         command: RunsCommand,
     },
+    /// Deploy (and enable) an nginx site config for a domain.
+    Nginx {
+        /// Domain to serve (nginx server_name), e.g. horizon.example.com.
+        domain: String,
+        /// Obtain a TLS certificate with certbot after deploying.
+        #[arg(long)]
+        https: bool,
+        /// Don't expose the control API (/api/) publicly.
+        #[arg(long)]
+        no_api: bool,
+        /// Settings file to derive the upstream address from.
+        #[arg(long, default_value_os_t = default_settings_path())]
+        config: PathBuf,
+    },
     /// Start the service (docker compose or systemd).
     Up(#[command(flatten)] ServiceArgs),
     /// Stop the service.
@@ -251,6 +265,12 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
             RunsCommand::Stop { id, client } => cmd_runs_stop(&id, &client).await,
             RunsCommand::Logs { id, client, tail } => cmd_runs_logs(&id, &client, tail).await,
         },
+        Command::Nginx {
+            domain,
+            https,
+            no_api,
+            config,
+        } => cmd_nginx(&domain, https, no_api, &config),
         Command::Up(s) => cmd_service(&s, Action::Up),
         Command::Down(s) => cmd_service(&s, Action::Down),
         Command::Status(s) => cmd_service(&s, Action::Status),
@@ -694,6 +714,99 @@ async fn cmd_runs_logs(id: &str, client: &ClientArgs, tail: u64) -> anyhow::Resu
     Ok(())
 }
 
+// ---- nginx deploy ------------------------------------------------------------
+
+/// Render the nginx server block for `domain`, proxying /hooks/ (and /api/
+/// when `api` is set) to `upstream`.
+fn nginx_site_conf(domain: &str, upstream: &str, api: bool) -> String {
+    let location = |path: &str| {
+        format!(
+            "    location {path} {{\n\
+             \x20       proxy_pass http://{upstream};\n\
+             \x20       proxy_set_header Host $host;\n\
+             \x20       proxy_set_header X-Real-IP $remote_addr;\n\
+             \x20       proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n\
+             \x20       proxy_set_header X-Forwarded-Proto $scheme;\n\
+             \x20   }}\n"
+        )
+    };
+    let mut conf = format!(
+        "# Deployed by `horizon nginx {domain}`. Re-run that command to update.\n\
+         server {{\n\
+         \x20   listen 80;\n\
+         \x20   server_name {domain};\n\n{}",
+        location("/hooks/")
+    );
+    if api {
+        conf.push('\n');
+        conf.push_str(&location("/api/"));
+    }
+    conf.push_str("}\n");
+    conf
+}
+
+/// Write the nginx site config for `domain`, enable it, reload nginx, and
+/// optionally obtain a TLS certificate via certbot.
+fn cmd_nginx(domain: &str, https: bool, no_api: bool, config: &Path) -> anyhow::Result<()> {
+    if unsafe { libc::geteuid() } != 0 {
+        bail!("this command writes /etc/nginx — run it with sudo");
+    }
+
+    // Proxy target: the address Horizon listens on (wildcard → loopback).
+    let upstream = read_settings(config)
+        .map(|s| s.listen.replace("0.0.0.0", "127.0.0.1"))
+        .unwrap_or_else(|| "127.0.0.1:8080".to_string());
+    let conf = nginx_site_conf(domain, &upstream, !no_api);
+
+    // Debian layout first (sites-available + enable symlink), conf.d otherwise.
+    let sites_available = Path::new("/etc/nginx/sites-available");
+    let sites_enabled = Path::new("/etc/nginx/sites-enabled");
+    let conf_d = Path::new("/etc/nginx/conf.d");
+    let site_path = if sites_available.is_dir() {
+        sites_available.join("horizon")
+    } else if conf_d.is_dir() {
+        conf_d.join("horizon.conf")
+    } else {
+        bail!(
+            "neither /etc/nginx/sites-available nor /etc/nginx/conf.d exists — is nginx installed?"
+        );
+    };
+    std::fs::write(&site_path, &conf).with_context(|| format!("write {}", site_path.display()))?;
+    println!("wrote {}", site_path.display());
+
+    if sites_available.is_dir() && sites_enabled.is_dir() {
+        let link = sites_enabled.join("horizon");
+        if std::fs::symlink_metadata(&link).is_err() {
+            std::os::unix::fs::symlink(&site_path, &link)
+                .with_context(|| format!("symlink {}", link.display()))?;
+            println!("enabled {}", link.display());
+        }
+    }
+
+    run_cmd("nginx", &["-t"])?;
+    run_cmd("systemctl", &["reload", "nginx"])?;
+
+    if https {
+        let certbot_ok = ProcCommand::new("certbot")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !certbot_ok {
+            bail!(
+                "certbot not found; install it first:\n  sudo apt install certbot python3-certbot-nginx\nthen re-run: horizon nginx {domain} --https"
+            );
+        }
+        run_cmd("certbot", &["--nginx", "-d", domain])?;
+    }
+
+    let scheme = if https { "https" } else { "http" };
+    println!("done: hooks at {scheme}://{domain}/hooks/<name>");
+    Ok(())
+}
+
 // ---- service lifecycle -------------------------------------------------------
 
 fn cmd_service(args: &ServiceArgs, action: Action) -> anyhow::Result<()> {
@@ -728,6 +841,24 @@ fn run_cmd(program: &str, args: &[&str]) -> anyhow::Result<()> {
         bail!("{program} exited with {status}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nginx_conf_renders_domain_upstream_and_api_toggle() {
+        let with_api = nginx_site_conf("h.example.com", "127.0.0.1:9999", true);
+        assert!(with_api.contains("server_name h.example.com;"));
+        assert!(with_api.contains("proxy_pass http://127.0.0.1:9999;"));
+        assert!(with_api.contains("location /hooks/"));
+        assert!(with_api.contains("location /api/"));
+
+        let without_api = nginx_site_conf("h.example.com", "127.0.0.1:8080", false);
+        assert!(!without_api.contains("location /api/"));
+        assert_eq!(without_api.matches("location ").count(), 1);
+    }
 }
 
 // ---- helpers -----------------------------------------------------------------

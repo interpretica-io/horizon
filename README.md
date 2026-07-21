@@ -142,6 +142,19 @@ horizon hooks ls
 horizon runs ls
 ```
 
+**Expose via nginx (optional):** one command writes the site config
+(proxying `/hooks/` and `/api/` to the local Horizon), enables it, checks it
+with `nginx -t`, and reloads nginx:
+
+```bash
+sudo horizon nginx horizon.example.com            # http
+sudo horizon nginx horizon.example.com --https    # + certbot TLS
+sudo horizon nginx horizon.example.com --no-api   # keep /api/ local-only
+```
+
+`--https` requires certbot (`sudo apt install certbot python3-certbot-nginx`).
+A reference template also ships at `/usr/share/horizon/nginx-horizon.conf`.
+
 **Upgrade:** `sudo apt install ./horizon_<newer>.deb` — config in
 `/etc/horizon` is preserved.
 

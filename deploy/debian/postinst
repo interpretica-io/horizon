@@ -63,6 +63,14 @@ EOF
       fi
     fi
 
+    # Stage the nginx site config when nginx is installed (Debian layout).
+    # Never enabled automatically: server_name and TLS are the admin's call.
+    nginx_hint=""
+    if [ -d /etc/nginx/sites-available ] && [ ! -e /etc/nginx/sites-available/horizon ]; then
+      cp /usr/share/horizon/nginx-horizon.conf /etc/nginx/sites-available/horizon
+      nginx_hint=yes
+    fi
+
     if [ -d /run/systemd/system ]; then
       systemctl daemon-reload || true
       systemctl enable horizon.service || true
@@ -76,6 +84,13 @@ local postgres database 'horizon' ready. To finish:
   1. add hooks:   horizon hooks add deploy --command "deploy.sh"
   2. start:       sudo systemctl start horizon
 EOF
+      if [ -n "$nginx_hint" ]; then
+        cat <<'EOF'
+To expose it via nginx:
+  sudo horizon nginx <your-domain>           # http
+  sudo horizon nginx <your-domain> --https   # + certbot TLS
+EOF
+      fi
     elif [ -n "$pg_port" ]; then
       cat <<EOF
 
