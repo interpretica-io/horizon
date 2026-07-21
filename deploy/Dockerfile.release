@@ -1,0 +1,18 @@
+# Assembly-only image for CI: no compilation happens here. The static musl
+# binaries are prebuilt by the `binaries` job (cross, no emulation) and land
+# in dist/<arch>/horizon before this build runs. Building the Rust code under
+# QEMU for arm64 took ~an hour; assembling this image takes minutes.
+#
+#   docker buildx build -f deploy/Dockerfile.release \
+#     --platform linux/amd64,linux/arm64 .
+FROM debian:bookworm-slim
+ARG TARGETARCH
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates git \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY dist/${TARGETARCH}/horizon /usr/local/bin/horizon
+RUN mkdir -p /app/logs /app/secrets /app/hooks.d
+EXPOSE 8080
+ENTRYPOINT ["horizon"]
+CMD ["serve", "/app/settings.json"]
