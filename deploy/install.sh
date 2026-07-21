@@ -66,6 +66,21 @@ JSON
 fi
 chown -R horizon:horizon "${ETC_DIR}"
 
+# Provision the default local database (matching the built-in database_url)
+# when a local PostgreSQL is reachable. Idempotent; skipped for remote Postgres.
+if id postgres >/dev/null 2>&1 \
+   && su -s /bin/sh postgres -c "psql -qAtc 'SELECT 1'" >/dev/null 2>&1; then
+  if [ -z "$(su -s /bin/sh postgres -c "psql -qAtc \"SELECT 1 FROM pg_roles WHERE rolname='horizon'\"")" ]; then
+    su -s /bin/sh postgres -c "psql -qc \"CREATE USER horizon PASSWORD 'horizon'\""
+  fi
+  if [ -z "$(su -s /bin/sh postgres -c "psql -qAtc \"SELECT 1 FROM pg_database WHERE datname='horizon'\"")" ]; then
+    su -s /bin/sh postgres -c "psql -qc \"CREATE DATABASE horizon OWNER horizon\""
+  fi
+  echo ">> postgres database 'horizon' ready"
+else
+  echo ">> no local postgres; create the database yourself (see README)"
+fi
+
 echo ">> installing systemd unit"
 curl -fsSL "https://raw.githubusercontent.com/${REPO}/main/deploy/horizon.service" \
   -o /etc/systemd/system/horizon.service
@@ -75,11 +90,10 @@ cat <<EOF
 
 Horizon installed. An API token was generated into ${ETC_DIR}/settings.json.
 Next steps:
-  1. ensure PostgreSQL is reachable (default:
-     postgres://horizon:horizon@127.0.0.1:5432/horizon — override with
-     "database_url" in settings.json)
-  2. drop hook fragments into ${ETC_DIR}/hooks.d/
-  3. systemctl enable --now horizon
+  1. drop hook fragments into ${ETC_DIR}/hooks.d/
+     (or: horizon hooks add deploy --command "deploy.sh")
+  2. systemctl enable --now horizon
+For a non-local database, set "database_url" in ${ETC_DIR}/settings.json.
   5. horizon hooks ls --config ${ETC_DIR}/settings.json
 
 Manage with:

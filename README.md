@@ -104,12 +104,17 @@ sudo apt install ./horizon_*.deb
 
 `postgresql` is a recommended dependency, so apt installs it unless you opt out.
 
-**2. Create the database** (skip if you point at an existing one):
+**2. Database — usually automatic.** When a local PostgreSQL is running, the
+package creates the `horizon` role and database itself (idempotently). If
+Postgres was installed in the same `apt` run and ended up configured *after*
+Horizon, or lives on another host, create it manually:
 
 ```bash
 sudo -u postgres psql -c "CREATE USER horizon PASSWORD 'horizon';"
 sudo -u postgres psql -c "CREATE DATABASE horizon OWNER horizon;"
 ```
+
+(For a remote database set `"database_url"` in `/etc/horizon/settings.json`.)
 
 **3. Configure (usually nothing to do):** the install generated
 `/etc/horizon/settings.json` with a random `api_token` and

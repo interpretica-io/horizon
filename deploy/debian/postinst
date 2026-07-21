@@ -27,15 +27,47 @@ EOF
     chown -R horizon:horizon /etc/horizon /var/lib/horizon
     chmod 750 /etc/horizon/secrets
 
+    # Provision the default local database (matching the built-in
+    # database_url) when a local PostgreSQL is reachable. Idempotent: existing
+    # role/database are left untouched. Skipped for absent/remote Postgres.
+    db_ready=""
+    if id postgres >/dev/null 2>&1 \
+       && su -s /bin/sh postgres -c "psql -qAtc 'SELECT 1'" >/dev/null 2>&1; then
+      if [ -z "$(su -s /bin/sh postgres -c "psql -qAtc \"SELECT 1 FROM pg_roles WHERE rolname='horizon'\"")" ]; then
+        su -s /bin/sh postgres -c "psql -qc \"CREATE USER horizon PASSWORD 'horizon'\"" \
+          || echo "warning: could not create postgres role 'horizon'" >&2
+      fi
+      if [ -z "$(su -s /bin/sh postgres -c "psql -qAtc \"SELECT 1 FROM pg_database WHERE datname='horizon'\"")" ]; then
+        su -s /bin/sh postgres -c "psql -qc \"CREATE DATABASE horizon OWNER horizon\"" \
+          || echo "warning: could not create postgres database 'horizon'" >&2
+      fi
+      # Verify the credentials the service will actually use.
+      if su -s /bin/sh postgres -c "psql 'postgres://horizon:horizon@127.0.0.1:5432/horizon' -qAtc 'SELECT 1'" >/dev/null 2>&1; then
+        db_ready=yes
+      else
+        echo "warning: cannot connect as 'horizon' with the default password;" >&2
+        echo "         fix the role or set \"database_url\" in /etc/horizon/settings.json" >&2
+      fi
+    fi
+
     if [ -d /run/systemd/system ]; then
       systemctl daemon-reload || true
       systemctl enable horizon.service || true
     fi
 
-    cat <<'EOF'
+    if [ -n "$db_ready" ]; then
+      cat <<'EOF'
+
+Horizon installed: API token generated into /etc/horizon/settings.json,
+local postgres database 'horizon' ready. To finish:
+  1. add hooks:   horizon hooks add deploy --command "deploy.sh"
+  2. start:       sudo systemctl start horizon
+EOF
+    else
+      cat <<'EOF'
 
 Horizon installed. An API token was generated into /etc/horizon/settings.json.
-To finish:
+No local PostgreSQL was reachable, so the database was NOT created. To finish:
   1. create the database, e.g.:
        sudo -u postgres psql -c "CREATE USER horizon PASSWORD 'horizon';"
        sudo -u postgres psql -c "CREATE DATABASE horizon OWNER horizon;"
@@ -43,6 +75,7 @@ To finish:
   2. add hooks:   horizon hooks add deploy --command "deploy.sh"
   3. start:       sudo systemctl start horizon
 EOF
+    fi
     ;;
 esac
 
