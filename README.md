@@ -244,7 +244,8 @@ refs, and runs the optional `pre_command`. The command then executes with the
 workspace as its working directory and `HORIZON_WORKSPACE` in the environment;
 afterwards the directory is deleted (`"keep": true` preserves it, e.g. for
 debugging). All setup output lands in the run log; the hook's `timeout_secs`
-covers setup plus command; a failing setup step fails the run.
+covers setup plus command (`0` disables the timeout entirely); a failing
+setup step fails the run.
 
 ```json
 {

@@ -104,7 +104,7 @@ pub enum HooksCommand {
         /// (simple mode).
         #[arg(long)]
         exclusive: bool,
-        /// Command timeout in seconds (simple mode).
+        /// Command timeout in seconds; 0 disables the timeout (simple mode).
         #[arg(long, default_value_t = 60)]
         timeout: u64,
         /// Static env var, repeatable: --env KEY=VALUE

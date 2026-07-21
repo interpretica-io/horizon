@@ -91,6 +91,7 @@ pub struct PlainHook {
     /// Per-run throwaway workspace with repo checkouts (see [`WorkspaceConfig`]).
     #[serde(default)]
     pub workspace: Option<WorkspaceConfig>,
+    /// Overall run timeout (workspace setup + command); 0 disables it.
     #[serde(default = "default_timeout")]
     pub timeout_secs: u64,
     #[serde(default)]
@@ -122,6 +123,7 @@ pub struct GithubAppHook {
     /// Per-run throwaway workspace with repo checkouts (see [`WorkspaceConfig`]).
     #[serde(default)]
     pub workspace: Option<WorkspaceConfig>,
+    /// Overall run timeout (workspace setup + command); 0 disables it.
     #[serde(default = "default_gh_timeout")]
     pub command_timeout_secs: u64,
     #[serde(default = "default_check_name")]
@@ -139,6 +141,7 @@ pub struct GithubAppHook {
 #[derive(Debug, Deserialize, Clone)]
 pub struct OnStatus {
     pub command: Vec<String>,
+    /// Callback timeout; 0 disables it.
     #[serde(default = "default_on_status_timeout")]
     pub timeout_secs: u64,
 }

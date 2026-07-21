@@ -365,7 +365,12 @@ async fn run_job(
     let log_arc = Arc::new(tokio::sync::Mutex::new(log_file));
 
     // One deadline covers workspace setup + pre_command + the hook command.
-    let deadline = tokio::time::Instant::now() + job.timeout;
+    // A zero timeout means no deadline at all.
+    let deadline = if job.timeout.is_zero() {
+        None
+    } else {
+        Some(tokio::time::Instant::now() + job.timeout)
+    };
 
     // Per-run workspace, when configured: <dir>/<hook>-<run_id>.
     let mut job = job;
@@ -527,7 +532,7 @@ async fn run_step(
     stdin_data: Option<Vec<u8>>,
     log: &Arc<tokio::sync::Mutex<tokio::fs::File>>,
     cancel: &Arc<Notify>,
-    deadline: tokio::time::Instant,
+    deadline: Option<tokio::time::Instant>,
 ) -> StepOutcome {
     command
         .stdin(if stdin_data.is_some() {
@@ -556,12 +561,18 @@ async fn run_step(
     let log_clone = log.clone();
     let stderr_task = tokio::spawn(async move { tee(stderr, log_clone).await });
 
+    let timeout = async {
+        match deadline {
+            Some(d) => tokio::time::sleep_until(d).await,
+            None => std::future::pending::<()>().await,
+        }
+    };
     let result = tokio::select! {
         r = child.wait() => match r {
             Ok(s) => StepOutcome::Exited(s),
             Err(e) => StepOutcome::WaitErr(e),
         },
-        _ = tokio::time::sleep_until(deadline) => StepOutcome::Timeout,
+        _ = timeout => StepOutcome::Timeout,
         _ = cancel.notified() => StepOutcome::Cancelled,
     };
 
@@ -801,7 +812,13 @@ async fn fire_on_status(
         }
     };
 
-    match tokio::time::timeout(cb.timeout, child.wait()).await {
+    // A zero timeout means wait indefinitely.
+    let waited = if cb.timeout.is_zero() {
+        Ok(child.wait().await)
+    } else {
+        tokio::time::timeout(cb.timeout, child.wait()).await
+    };
+    match waited {
         Ok(Ok(s)) => {
             if !s.success() {
                 warn!(%run_id, exit=?s.code(), "on_status callback exited non-zero");
