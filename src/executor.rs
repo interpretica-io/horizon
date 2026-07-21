@@ -11,6 +11,7 @@ use tokio_util::task::TaskTracker;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
+use crate::config::WorkspaceConfig;
 use crate::github::api::CheckRunsApi;
 use crate::store::{self, RunStatus};
 
@@ -42,8 +43,58 @@ pub struct Job {
     /// Serialize with other runs of the same hook: wait until the previous
     /// run finishes before starting.
     pub exclusive: bool,
+    /// Per-run throwaway workspace with repo checkouts.
+    pub workspace: Option<WorkspaceConfig>,
     pub completion: Option<GithubCompletion>,
     pub on_status: Option<OnStatusCallback>,
+}
+
+/// Expand `$VAR` / `${VAR}` from `env` (last binding wins; unknown vars expand
+/// to the empty string). Used for workspace repo URLs and refs so branches and
+/// tokens can come from the request body / hook env.
+fn expand_env(input: &str, env: &[(String, String)]) -> String {
+    let lookup = |name: &str| -> String {
+        env.iter()
+            .rev()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default()
+    };
+    let mut out = String::new();
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '$' {
+            out.push(c);
+            continue;
+        }
+        match chars.peek() {
+            Some('{') => {
+                chars.next();
+                let mut name = String::new();
+                for c in chars.by_ref() {
+                    if c == '}' {
+                        break;
+                    }
+                    name.push(c);
+                }
+                out.push_str(&lookup(&name));
+            }
+            Some(c) if c.is_ascii_alphanumeric() || *c == '_' => {
+                let mut name = String::new();
+                while let Some(c) = chars.peek() {
+                    if c.is_ascii_alphanumeric() || *c == '_' {
+                        name.push(*c);
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                out.push_str(&lookup(&name));
+            }
+            _ => out.push('$'),
+        }
+    }
+    out
 }
 
 /// A resolved OS user to drop privileges to before exec.
@@ -236,8 +287,10 @@ impl Executor {
     }
 }
 
-enum Outcome {
-    Exited(std::io::Result<std::process::ExitStatus>),
+enum StepOutcome {
+    Exited(std::process::ExitStatus),
+    SpawnErr(std::io::Error),
+    WaitErr(std::io::Error),
     Timeout,
     Cancelled,
 }
@@ -311,108 +364,115 @@ async fn run_job(
     };
     let log_arc = Arc::new(tokio::sync::Mutex::new(log_file));
 
-    let mut command = Command::new(&job.command[0]);
-    command.args(&job.command[1..]);
-    // Own process group, so cancel/timeout can kill the whole tree — killing
-    // just the direct child leaves grandchildren running and holding the
-    // stdout/stderr pipes open.
-    command.process_group(0);
-    // User env first so hook-configured vars can still override HOME etc.
-    if let Some(user) = &job.user {
-        if let Err(e) = apply_run_user(&mut command, user) {
-            error!(%run_id, error=%e, "run user setup failed");
-            finalize(
-                &pool,
-                &checks,
-                &job,
-                run_id,
-                RunStatus::Error,
-                None,
-                Some(&format!("run as user: {e}")),
-                "",
-            )
-            .await;
-            cancels.remove(&run_id);
-            return;
-        }
-    }
-    for (k, v) in &job.env {
-        command.env(k, v);
-    }
-    command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    // One deadline covers workspace setup + pre_command + the hook command.
+    let deadline = tokio::time::Instant::now() + job.timeout;
 
-    let mut child = match command.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            error!(%run_id, error=%e, "spawn failed");
-            finalize(
-                &pool,
-                &checks,
-                &job,
-                run_id,
-                RunStatus::Error,
-                None,
-                Some(&format!("spawn: {e}")),
-                "",
-            )
-            .await;
-            cancels.remove(&run_id);
-            return;
-        }
-    };
-
-    let mut stdin = child.stdin.take().expect("piped stdin");
-    let stdin_payload = job.stdin.clone();
-    let stdin_task = tokio::spawn(async move {
-        let _ = stdin.write_all(&stdin_payload).await;
-    });
-
-    let stdout = child.stdout.take().expect("piped stdout");
-    let stderr = child.stderr.take().expect("piped stderr");
-    let log_clone = log_arc.clone();
-    let stdout_task = tokio::spawn(async move { tee(stdout, log_clone).await });
-    let log_clone = log_arc.clone();
-    let stderr_task = tokio::spawn(async move { tee(stderr, log_clone).await });
-
-    let result = tokio::select! {
-        r = child.wait() => Outcome::Exited(r),
-        _ = tokio::time::sleep(job.timeout) => Outcome::Timeout,
-        _ = cancel.notified() => Outcome::Cancelled,
-    };
-
-    if !matches!(result, Outcome::Exited(_)) {
-        kill_process_group(&child);
-        let _ = child.kill().await;
-        let _ = child.wait().await;
-    }
-
-    let _ = stdin_task.await;
-    let _ = stdout_task.await;
-    let _ = stderr_task.await;
-
-    let (status, exit_code, error_msg) = match result {
-        Outcome::Exited(Ok(s)) => {
-            let code = s.code();
-            if s.success() {
-                (RunStatus::Success, code, None)
-            } else {
-                (RunStatus::Failure, code, None)
+    // Per-run workspace, when configured: <dir>/<hook>-<run_id>.
+    let mut job = job;
+    let mut workspace_dir: Option<PathBuf> = None;
+    if let Some(ws) = &job.workspace {
+        let dir = ws.dir.join(format!("{}-{}", job.hook, run_id));
+        match prepare_workspace(&dir, job.user.as_deref()) {
+            Ok(()) => {
+                job.env
+                    .push(("HORIZON_WORKSPACE".into(), dir.display().to_string()));
+                workspace_dir = Some(dir);
+            }
+            Err(e) => {
+                error!(%run_id, error=%e, "workspace setup failed");
+                finalize(
+                    &pool,
+                    &checks,
+                    &job,
+                    run_id,
+                    RunStatus::Error,
+                    None,
+                    Some(&format!("workspace: {e}")),
+                    "",
+                )
+                .await;
+                cancels.remove(&run_id);
+                return;
             }
         }
-        Outcome::Exited(Err(e)) => (RunStatus::Error, None, Some(format!("wait: {e}"))),
-        Outcome::Timeout => (
-            RunStatus::Timeout,
-            None,
-            Some("command exceeded timeout".to_string()),
-        ),
-        Outcome::Cancelled => (
-            RunStatus::Cancelled,
-            None,
-            Some("superseded or cancelled".to_string()),
-        ),
+    }
+
+    let (status, exit_code, error_msg) = 'run: {
+        // Workspace setup steps: clones, checkouts, pre_command. A failing
+        // step aborts the run before the hook command starts.
+        if let Some(ws) = &job.workspace {
+            let steps = match workspace_steps(ws, &job.env) {
+                Ok(s) => s,
+                Err(e) => break 'run (RunStatus::Error, None, Some(format!("workspace: {e}"))),
+            };
+            for (label, mut cmd) in steps {
+                if let Err(e) = configure_command(&mut cmd, &job, workspace_dir.as_deref()) {
+                    break 'run (RunStatus::Error, None, Some(format!("{label}: {e}")));
+                }
+                log_note(&log_arc, &label).await;
+                match run_step(cmd, None, &log_arc, &cancel, deadline).await {
+                    StepOutcome::Exited(s) if s.success() => {}
+                    StepOutcome::Exited(s) => {
+                        break 'run (RunStatus::Error, s.code(), Some(format!("{label} failed")))
+                    }
+                    StepOutcome::SpawnErr(e) | StepOutcome::WaitErr(e) => {
+                        break 'run (RunStatus::Error, None, Some(format!("{label}: {e}")))
+                    }
+                    StepOutcome::Timeout => {
+                        break 'run (
+                            RunStatus::Timeout,
+                            None,
+                            Some(format!("timeout during {label}")),
+                        )
+                    }
+                    StepOutcome::Cancelled => {
+                        break 'run (
+                            RunStatus::Cancelled,
+                            None,
+                            Some("superseded or cancelled".to_string()),
+                        )
+                    }
+                }
+            }
+        }
+
+        // The hook command itself; the request body arrives on stdin.
+        let mut command = Command::new(&job.command[0]);
+        command.args(&job.command[1..]);
+        if let Err(e) = configure_command(&mut command, &job, workspace_dir.as_deref()) {
+            error!(%run_id, error=%e, "run user setup failed");
+            break 'run (RunStatus::Error, None, Some(format!("run as user: {e}")));
+        }
+        match run_step(
+            command,
+            Some(job.stdin.clone()),
+            &log_arc,
+            &cancel,
+            deadline,
+        )
+        .await
+        {
+            StepOutcome::Exited(s) => {
+                let code = s.code();
+                if s.success() {
+                    (RunStatus::Success, code, None)
+                } else {
+                    (RunStatus::Failure, code, None)
+                }
+            }
+            StepOutcome::SpawnErr(e) => (RunStatus::Error, None, Some(format!("spawn: {e}"))),
+            StepOutcome::WaitErr(e) => (RunStatus::Error, None, Some(format!("wait: {e}"))),
+            StepOutcome::Timeout => (
+                RunStatus::Timeout,
+                None,
+                Some("command exceeded timeout".to_string()),
+            ),
+            StepOutcome::Cancelled => (
+                RunStatus::Cancelled,
+                None,
+                Some("superseded or cancelled".to_string()),
+            ),
+        }
     };
 
     let tail = read_tail(&log_path, 4096).await.unwrap_or_default();
@@ -427,7 +487,188 @@ async fn run_job(
         &tail,
     )
     .await;
+
+    // Cleanup after finalize so on_status callbacks can still read artifacts.
+    if let (Some(ws), Some(dir)) = (&job.workspace, &workspace_dir) {
+        if !ws.keep {
+            if let Err(e) = tokio::fs::remove_dir_all(dir).await {
+                warn!(%run_id, error=%e, "workspace cleanup failed");
+            }
+        }
+    }
     cancels.remove(&run_id);
+}
+
+/// Common per-command setup: own process group (so cancel/timeout can kill the
+/// whole tree), run user, environment, and the workspace working directory.
+fn configure_command(
+    command: &mut Command,
+    job: &Job,
+    workspace: Option<&Path>,
+) -> anyhow::Result<()> {
+    command.process_group(0);
+    // User env first so hook-configured vars can still override HOME etc.
+    if let Some(user) = &job.user {
+        apply_run_user(command, user)?;
+    }
+    for (k, v) in &job.env {
+        command.env(k, v);
+    }
+    if let Some(ws) = workspace {
+        command.current_dir(ws);
+    }
+    Ok(())
+}
+
+/// Run one command to completion, teeing stdout/stderr into the run log.
+/// `stdin_data` (the webhook body) is piped in when given, else stdin is null.
+async fn run_step(
+    mut command: Command,
+    stdin_data: Option<Vec<u8>>,
+    log: &Arc<tokio::sync::Mutex<tokio::fs::File>>,
+    cancel: &Arc<Notify>,
+    deadline: tokio::time::Instant,
+) -> StepOutcome {
+    command
+        .stdin(if stdin_data.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = match command.spawn() {
+        Ok(c) => c,
+        Err(e) => return StepOutcome::SpawnErr(e),
+    };
+
+    let stdin_task = stdin_data.map(|data| {
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        tokio::spawn(async move {
+            let _ = stdin.write_all(&data).await;
+        })
+    });
+    let stdout = child.stdout.take().expect("piped stdout");
+    let stderr = child.stderr.take().expect("piped stderr");
+    let log_clone = log.clone();
+    let stdout_task = tokio::spawn(async move { tee(stdout, log_clone).await });
+    let log_clone = log.clone();
+    let stderr_task = tokio::spawn(async move { tee(stderr, log_clone).await });
+
+    let result = tokio::select! {
+        r = child.wait() => match r {
+            Ok(s) => StepOutcome::Exited(s),
+            Err(e) => StepOutcome::WaitErr(e),
+        },
+        _ = tokio::time::sleep_until(deadline) => StepOutcome::Timeout,
+        _ = cancel.notified() => StepOutcome::Cancelled,
+    };
+
+    if matches!(result, StepOutcome::Timeout | StepOutcome::Cancelled) {
+        kill_process_group(&child);
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    }
+
+    if let Some(t) = stdin_task {
+        let _ = t.await;
+    }
+    let _ = stdout_task.await;
+    let _ = stderr_task.await;
+    result
+}
+
+/// Create the per-run workspace dir, owned by the run user so its processes
+/// can write there (the service itself may be root).
+fn prepare_workspace(dir: &Path, user: Option<&str>) -> anyhow::Result<()> {
+    std::fs::create_dir_all(dir).map_err(|e| anyhow::anyhow!("create {}: {e}", dir.display()))?;
+    if let Some(name) = user {
+        if unsafe { libc::geteuid() } == 0 {
+            let u = lookup_user(name)?;
+            use std::os::unix::ffi::OsStrExt;
+            let cdir = std::ffi::CString::new(dir.as_os_str().as_bytes())?;
+            if unsafe { libc::chown(cdir.as_ptr(), u.uid, u.gid) } != 0 {
+                anyhow::bail!(
+                    "chown {}: {}",
+                    dir.display(),
+                    std::io::Error::last_os_error()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Build the workspace setup commands: one clone (plus optional checkout) per
+/// repo, then the pre_command. URLs and refs are `$VAR`-expanded from the run
+/// environment. All commands run with the workspace as working directory.
+fn workspace_steps(
+    ws: &WorkspaceConfig,
+    env: &[(String, String)],
+) -> anyhow::Result<Vec<(String, Command)>> {
+    let mut steps = Vec::new();
+    for repo in &ws.repos {
+        let url = expand_env(&repo.url, env);
+        if url.is_empty() {
+            anyhow::bail!("repo url '{}' expanded to empty", repo.url);
+        }
+        let dest = match &repo.path {
+            Some(p) => p.clone(),
+            None => repo_basename(&url)?,
+        };
+        let mut c = Command::new("git");
+        c.args(["clone", "--", url.as_str(), dest.as_str()]);
+        steps.push((format!("clone {} -> {dest}", redact_url(&url)), c));
+        if let Some(r) = &repo.git_ref {
+            let r = expand_env(r, env);
+            if r.starts_with('-') {
+                anyhow::bail!("ref '{r}' must not start with '-'");
+            }
+            // An unset/empty ref keeps the clone's default branch. Trailing
+            // `--` forces <ref> to be a revision, and dwim still materializes
+            // remote branches; SHAs/tags give a detached HEAD.
+            if !r.is_empty() {
+                let mut c = Command::new("git");
+                c.args(["-C", dest.as_str(), "checkout", r.as_str(), "--"]);
+                steps.push((format!("checkout {dest} @ {r}"), c));
+            }
+        }
+    }
+    if let Some(pre) = &ws.pre_command {
+        let mut c = Command::new(&pre[0]);
+        c.args(&pre[1..]);
+        steps.push(("pre_command".to_string(), c));
+    }
+    Ok(steps)
+}
+
+/// Directory name for a clone URL: last path segment without `.git`.
+fn repo_basename(url: &str) -> anyhow::Result<String> {
+    let trimmed = url.trim_end_matches('/');
+    let last = trimmed.rsplit(['/', ':']).next().unwrap_or("");
+    let name = last.trim_end_matches(".git");
+    if name.is_empty() {
+        anyhow::bail!("cannot derive directory name from repo url '{url}'");
+    }
+    Ok(name.to_string())
+}
+
+/// Strip userinfo (`user:token@`) from a URL for logging.
+fn redact_url(url: &str) -> String {
+    match (url.find("://"), url.find('@')) {
+        (Some(s), Some(a)) if a > s => format!("{}***@{}", &url[..s + 3], &url[a + 1..]),
+        _ => url.to_string(),
+    }
+}
+
+/// Write a horizon marker line into the run log.
+async fn log_note(log: &Arc<tokio::sync::Mutex<tokio::fs::File>>, msg: &str) {
+    let mut g = log.lock().await;
+    let _ = g
+        .write_all(format!(">>> horizon: {msg}\n").as_bytes())
+        .await;
+    let _ = g.flush().await;
 }
 
 /// SIGKILL the child's whole process group (it is its own group leader via
@@ -589,6 +830,44 @@ mod tests {
     #[test]
     fn lookup_user_unknown_errors() {
         assert!(lookup_user("horizon-no-such-user").is_err());
+    }
+
+    #[test]
+    fn expand_env_substitutes_known_and_drops_unknown() {
+        let env = vec![
+            ("BRANCH".to_string(), "feature/x".to_string()),
+            ("GH_PAT".to_string(), "tok123".to_string()),
+        ];
+        assert_eq!(expand_env("$BRANCH", &env), "feature/x");
+        assert_eq!(expand_env("${BRANCH}", &env), "feature/x");
+        assert_eq!(
+            expand_env("https://x:$GH_PAT@host/r.git", &env),
+            "https://x:tok123@host/r.git"
+        );
+        assert_eq!(expand_env("$MISSING/tail", &env), "/tail");
+        assert_eq!(expand_env("a$", &env), "a$");
+        assert_eq!(expand_env("no vars", &env), "no vars");
+    }
+
+    #[test]
+    fn repo_basename_from_urls() {
+        assert_eq!(repo_basename("https://h/org/repo.git").unwrap(), "repo");
+        assert_eq!(repo_basename("git@h:org/repo.git").unwrap(), "repo");
+        assert_eq!(repo_basename("/srv/git/repo").unwrap(), "repo");
+        assert_eq!(repo_basename("https://h/org/repo/").unwrap(), "repo");
+        assert!(repo_basename("").is_err());
+    }
+
+    #[test]
+    fn redact_url_strips_userinfo() {
+        assert_eq!(
+            redact_url("https://x:tok@h/org/repo.git"),
+            "https://***@h/org/repo.git"
+        );
+        assert_eq!(
+            redact_url("https://h/org/repo.git"),
+            "https://h/org/repo.git"
+        );
     }
 
     #[test]

@@ -96,6 +96,7 @@ pub async fn handle(state: PlainState, headers: HeaderMap, body: Bytes) -> Respo
         stdin: body.to_vec(),
         user: state.cfg.user.clone(),
         exclusive: state.cfg.exclusive,
+        workspace: state.cfg.workspace.clone(),
         completion: None,
         on_status,
     };

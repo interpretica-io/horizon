@@ -236,6 +236,45 @@ finishes, then starts. Runs of different hooks are unaffected (the global
 `executor.max_concurrent` still applies). A queued exclusive run can be
 dropped with `horizon runs stop <id>` before it ever starts.
 
+**Workspaces (CI-style runs).** A hook with a `workspace` block gets a fresh
+`<dir>/<hook>-<run-id>` directory for every run, so parallel runs are fully
+isolated (bounded only by `executor.max_concurrent`). Before the hook command
+runs, Horizon clones the configured repos into it, checks out the requested
+refs, and runs the optional `pre_command`. The command then executes with the
+workspace as its working directory and `HORIZON_WORKSPACE` in the environment;
+afterwards the directory is deleted (`"keep": true` preserves it, e.g. for
+debugging). All setup output lands in the run log; the hook's `timeout_secs`
+covers setup plus command; a failing setup step fails the run.
+
+```json
+{
+  "type": "plain",
+  "name": "ci",
+  "path": "/hooks/ci",
+  "token": "...",
+  "user": "ci",
+  "env": { "GH_PAT": "ghp_..." },
+  "env_from_body": { "BRANCH": "branch" },
+  "workspace": {
+    "dir": "/var/lib/horizon/workspaces",
+    "repos": [
+      { "url": "https://x:$GH_PAT@github.com/org/app.git", "ref": "$BRANCH" },
+      { "url": "https://github.com/org/deps.git", "path": "deps", "ref": "v2.1" }
+    ],
+    "pre_command": ["sh", "-c", "./app/scripts/setup.sh"]
+  },
+  "command": ["sh", "-c", "cd app && ./scripts/test.sh"],
+  "timeout_secs": 1800
+}
+```
+
+`url` and `ref` support `$VAR` / `${VAR}` expansion from the run environment:
+branches can come from the request body (`env_from_body`, as above — trigger
+with `curl -d '{"branch":"feature/x"}'`), from `HORIZON_REF` on GitHub App
+hooks, and tokens from the hook's static `env`. An unset or empty `ref` keeps
+the clone's default branch. `path` defaults to the repo basename. Workspace
+hooks are configured via JSON fragments (`horizon hooks add --from-file`).
+
 **Authentication.** Every plain hook must set at least one of:
 
 - `"token": "..."` — the caller sends `Authorization: Bearer <token>`. Simplest;

@@ -88,6 +88,9 @@ pub struct PlainHook {
     /// finishes instead of executing concurrently.
     #[serde(default)]
     pub exclusive: bool,
+    /// Per-run throwaway workspace with repo checkouts (see [`WorkspaceConfig`]).
+    #[serde(default)]
+    pub workspace: Option<WorkspaceConfig>,
     #[serde(default = "default_timeout")]
     pub timeout_secs: u64,
     #[serde(default)]
@@ -116,6 +119,9 @@ pub struct GithubAppHook {
     /// finishes instead of executing concurrently.
     #[serde(default)]
     pub exclusive: bool,
+    /// Per-run throwaway workspace with repo checkouts (see [`WorkspaceConfig`]).
+    #[serde(default)]
+    pub workspace: Option<WorkspaceConfig>,
     #[serde(default = "default_gh_timeout")]
     pub command_timeout_secs: u64,
     #[serde(default = "default_check_name")]
@@ -135,6 +141,42 @@ pub struct OnStatus {
     pub command: Vec<String>,
     #[serde(default = "default_on_status_timeout")]
     pub timeout_secs: u64,
+}
+
+/// Per-run throwaway workspace: a fresh `<dir>/<hook>-<run-id>` directory is
+/// created for every run, the configured repos are cloned into it, `pre_command`
+/// runs, and then the hook command executes with the workspace as its working
+/// directory (and `HORIZON_WORKSPACE` in the environment). Parallel runs never
+/// share a workspace.
+#[derive(Debug, Deserialize, Clone)]
+pub struct WorkspaceConfig {
+    /// Parent directory for the per-run workspaces.
+    pub dir: PathBuf,
+    /// Repositories cloned into the workspace before the command runs.
+    #[serde(default)]
+    pub repos: Vec<RepoConfig>,
+    /// Optional setup command executed in the workspace after cloning,
+    /// before the hook command.
+    #[serde(default)]
+    pub pre_command: Option<Vec<String>>,
+    /// Keep the workspace after the run instead of deleting it.
+    #[serde(default)]
+    pub keep: bool,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct RepoConfig {
+    /// Clone URL. `$VAR` / `${VAR}` are expanded from the run environment, so
+    /// tokens can come from hook `env` (e.g. `https://x:$GH_PAT@github.com/...`).
+    pub url: String,
+    /// Ref (branch/tag/SHA) to check out; also `$VAR`-expanded, so it can come
+    /// from the request body (`env_from_body`) or `HORIZON_REF`. When unset or
+    /// expanding to empty, the clone's default branch is kept.
+    #[serde(default, rename = "ref")]
+    pub git_ref: Option<String>,
+    /// Directory inside the workspace to clone into (default: repo basename).
+    #[serde(default)]
+    pub path: Option<String>,
 }
 
 fn default_listen() -> String {
@@ -345,7 +387,43 @@ impl Settings {
                     }
                 }
             }
+            let workspace = match hook {
+                HookConfig::Plain(p) => p.workspace.as_ref(),
+                HookConfig::GithubApp(g) => g.workspace.as_ref(),
+            };
+            if let Some(ws) = workspace {
+                validate_workspace(hook.name(), ws)?;
+            }
         }
         Ok(())
     }
+}
+
+fn validate_workspace(hook: &str, ws: &WorkspaceConfig) -> anyhow::Result<()> {
+    if ws.dir.as_os_str().is_empty() {
+        anyhow::bail!("hook '{hook}' workspace dir is empty");
+    }
+    if let Some(pre) = &ws.pre_command {
+        if pre.is_empty() {
+            anyhow::bail!("hook '{hook}' workspace pre_command is empty");
+        }
+    }
+    for repo in &ws.repos {
+        if repo.url.is_empty() {
+            anyhow::bail!("hook '{hook}' workspace repo has empty url");
+        }
+        if let Some(p) = &repo.path {
+            let path = std::path::Path::new(p);
+            if path.is_absolute()
+                || path
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                anyhow::bail!(
+                    "hook '{hook}' workspace repo path '{p}' must be relative, without .."
+                );
+            }
+        }
+    }
+    Ok(())
 }
