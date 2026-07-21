@@ -51,12 +51,23 @@ mkdir -p /var/lib/horizon/logs
 chown -R horizon:horizon /var/lib/horizon
 chmod 750 "${ETC_DIR}/secrets"
 
-# Minimal config with a random API token; everything else (listen,
-# database_url, logs_dir, hooks_dir) has a built-in default.
+# Local cluster port, if any (may be non-5432 when the default port is taken).
+pg_port=""
+if id postgres >/dev/null 2>&1; then
+  pg_port="$(su -s /bin/sh postgres -c "psql -qAtc 'SHOW port'" 2>/dev/null || true)"
+fi
+
+# Minimal config with a random API token; everything else has a built-in
+# default. database_url is baked in only for a non-default local port.
 if [ ! -f "${ETC_DIR}/settings.json" ]; then
   token="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+  db_line=""
+  if [ -n "$pg_port" ] && [ "$pg_port" != "5432" ]; then
+    db_line="
+  \"database_url\": \"postgres://horizon:horizon@127.0.0.1:${pg_port}/horizon\","
+  fi
   cat > "${ETC_DIR}/settings.json" <<JSON
-{
+{${db_line}
   "api_token": "${token}",
   "run_user": "horizon"
 }
@@ -66,17 +77,16 @@ JSON
 fi
 chown -R horizon:horizon "${ETC_DIR}"
 
-# Provision the default local database (matching the built-in database_url)
-# when a local PostgreSQL is reachable. Idempotent; skipped for remote Postgres.
-if id postgres >/dev/null 2>&1 \
-   && su -s /bin/sh postgres -c "psql -qAtc 'SELECT 1'" >/dev/null 2>&1; then
+# Provision the database on the local cluster (via socket, port-agnostic).
+# Idempotent; skipped for absent/remote Postgres.
+if [ -n "$pg_port" ]; then
   if [ -z "$(su -s /bin/sh postgres -c "psql -qAtc \"SELECT 1 FROM pg_roles WHERE rolname='horizon'\"")" ]; then
     su -s /bin/sh postgres -c "psql -qc \"CREATE USER horizon PASSWORD 'horizon'\""
   fi
   if [ -z "$(su -s /bin/sh postgres -c "psql -qAtc \"SELECT 1 FROM pg_database WHERE datname='horizon'\"")" ]; then
     su -s /bin/sh postgres -c "psql -qc \"CREATE DATABASE horizon OWNER horizon\""
   fi
-  echo ">> postgres database 'horizon' ready"
+  echo ">> postgres database 'horizon' ready (cluster port ${pg_port})"
 else
   echo ">> no local postgres; create the database yourself (see README)"
 fi

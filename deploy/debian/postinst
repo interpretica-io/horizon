@@ -1,6 +1,7 @@
 #!/bin/sh
-# Debian/Ubuntu post-install: create the service user, config/data dirs, and
-# enable (but do not start) the service — it needs settings + a database first.
+# Debian/Ubuntu post-install: create the service user, config/data dirs, the
+# local database when Postgres is present, and enable (but do not start) the
+# service.
 set -e
 
 case "$1" in
@@ -11,12 +12,25 @@ case "$1" in
 
     mkdir -p /etc/horizon/hooks.d /etc/horizon/secrets /var/lib/horizon/logs
 
+    # Local cluster port, if any. May differ from 5432 — e.g. when something
+    # else (often a dockerized Postgres) already occupies the default port.
+    pg_port=""
+    if id postgres >/dev/null 2>&1; then
+      pg_port="$(su -s /bin/sh postgres -c "psql -qAtc 'SHOW port'" 2>/dev/null || true)"
+    fi
+
     # First install: minimal config with a random API token. Everything else
-    # (listen, database_url, logs_dir, hooks_dir) has a built-in default.
+    # has a built-in default; database_url is baked in only when the local
+    # cluster is not on the default port.
     if [ ! -f /etc/horizon/settings.json ]; then
       token="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+      db_line=""
+      if [ -n "$pg_port" ] && [ "$pg_port" != "5432" ]; then
+        db_line="
+  \"database_url\": \"postgres://horizon:horizon@127.0.0.1:${pg_port}/horizon\","
+      fi
       cat > /etc/horizon/settings.json <<EOF
-{
+{${db_line}
   "api_token": "${token}",
   "run_user": "horizon"
 }
@@ -27,12 +41,11 @@ EOF
     chown -R horizon:horizon /etc/horizon /var/lib/horizon
     chmod 750 /etc/horizon/secrets
 
-    # Provision the default local database (matching the built-in
-    # database_url) when a local PostgreSQL is reachable. Idempotent: existing
-    # role/database are left untouched. Skipped for absent/remote Postgres.
+    # Provision the database on the local cluster (via socket, so the port
+    # doesn't matter). Idempotent: existing role/database are left untouched.
     db_ready=""
-    if id postgres >/dev/null 2>&1 \
-       && su -s /bin/sh postgres -c "psql -qAtc 'SELECT 1'" >/dev/null 2>&1; then
+    check_url=""
+    if [ -n "$pg_port" ]; then
       if [ -z "$(su -s /bin/sh postgres -c "psql -qAtc \"SELECT 1 FROM pg_roles WHERE rolname='horizon'\"")" ]; then
         su -s /bin/sh postgres -c "psql -qc \"CREATE USER horizon PASSWORD 'horizon'\"" \
           || echo "warning: could not create postgres role 'horizon'" >&2
@@ -41,12 +54,12 @@ EOF
         su -s /bin/sh postgres -c "psql -qc \"CREATE DATABASE horizon OWNER horizon\"" \
           || echo "warning: could not create postgres database 'horizon'" >&2
       fi
-      # Verify the credentials the service will actually use.
-      if su -s /bin/sh postgres -c "psql 'postgres://horizon:horizon@127.0.0.1:5432/horizon' -qAtc 'SELECT 1'" >/dev/null 2>&1; then
+      # Verify the URL the service will actually use: the configured one if
+      # present, else the built-in default pointed at the detected port.
+      check_url="$(sed -n 's/.*"database_url"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' /etc/horizon/settings.json)"
+      [ -n "$check_url" ] || check_url="postgres://horizon:horizon@127.0.0.1:${pg_port}/horizon"
+      if su -s /bin/sh postgres -c "psql '${check_url}' -qAtc 'SELECT 1'" >/dev/null 2>&1; then
         db_ready=yes
-      else
-        echo "warning: cannot connect as 'horizon' with the default password;" >&2
-        echo "         fix the role or set \"database_url\" in /etc/horizon/settings.json" >&2
       fi
     fi
 
@@ -62,6 +75,16 @@ Horizon installed: API token generated into /etc/horizon/settings.json,
 local postgres database 'horizon' ready. To finish:
   1. add hooks:   horizon hooks add deploy --command "deploy.sh"
   2. start:       sudo systemctl start horizon
+EOF
+    elif [ -n "$pg_port" ]; then
+      cat <<EOF
+
+Horizon installed; API token generated into /etc/horizon/settings.json.
+The database 'horizon' exists on the local cluster (port ${pg_port}), but
+connecting via
+  ${check_url}
+failed. Check that "database_url" in /etc/horizon/settings.json points at the
+right host:port with the right password, then: sudo systemctl start horizon
 EOF
     else
       cat <<'EOF'
