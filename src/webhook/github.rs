@@ -277,6 +277,7 @@ async fn enqueue_run(
             user: cfg.user.clone(),
             exclusive: cfg.exclusive,
             workspace: cfg.workspace.clone(),
+            artifacts: cfg.artifacts.clone(),
             completion: Some(GithubCompletion {
                 app_id: cfg.app_id,
                 installation_id: intent.installation_id,

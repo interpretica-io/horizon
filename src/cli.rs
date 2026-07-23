@@ -176,6 +176,17 @@ pub enum RunsCommand {
         #[arg(long, default_value_t = 16384)]
         tail: u64,
     },
+    /// List a run's artifacts, or download one.
+    Artifacts {
+        id: String,
+        /// Artifact path to download (omit to list all).
+        path: Option<String>,
+        /// Where to write the downloaded file (default: its file name).
+        #[arg(long, short)]
+        output: Option<PathBuf>,
+        #[command(flatten)]
+        client: ClientArgs,
+    },
 }
 
 /// Options for service lifecycle commands.
@@ -264,6 +275,12 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
             RunsCommand::Show { id, client } => cmd_runs_show(&id, &client).await,
             RunsCommand::Stop { id, client } => cmd_runs_stop(&id, &client).await,
             RunsCommand::Logs { id, client, tail } => cmd_runs_logs(&id, &client, tail).await,
+            RunsCommand::Artifacts {
+                id,
+                path,
+                output,
+                client,
+            } => cmd_runs_artifacts(&id, path.as_deref(), output, &client).await,
         },
         Command::Nginx {
             domain,
@@ -711,6 +728,62 @@ async fn cmd_runs_logs(id: &str, client: &ClientArgs, tail: u64) -> anyhow::Resu
         .await?;
     let resp = check_status(resp).await?;
     print!("{}", resp.text().await?);
+    Ok(())
+}
+
+async fn cmd_runs_artifacts(
+    id: &str,
+    path: Option<&str>,
+    output: Option<PathBuf>,
+    client: &ClientArgs,
+) -> anyhow::Result<()> {
+    let ep = resolve_endpoint(client)?;
+    let http = reqwest::Client::new();
+    match path {
+        None => {
+            let resp = with_auth(
+                &ep,
+                http.get(format!("{}/api/runs/{}/artifacts", ep.base, id)),
+            )
+            .send()
+            .await?;
+            let resp = check_status(resp).await?;
+            #[derive(serde::Deserialize)]
+            struct Entry {
+                path: String,
+                size: u64,
+            }
+            let entries: Vec<Entry> = resp.json().await?;
+            if entries.is_empty() {
+                println!("(no artifacts)");
+                return Ok(());
+            }
+            println!("{:<12} PATH", "SIZE");
+            for e in entries {
+                println!("{:<12} {}", e.size, e.path);
+            }
+        }
+        Some(p) => {
+            let resp = with_auth(
+                &ep,
+                http.get(format!("{}/api/runs/{}/artifacts/{}", ep.base, id, p)),
+            )
+            .send()
+            .await?;
+            let resp = check_status(resp).await?;
+            let bytes = resp.bytes().await?;
+            let out = output.unwrap_or_else(|| {
+                PathBuf::from(
+                    std::path::Path::new(p)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "artifact".into()),
+                )
+            });
+            std::fs::write(&out, &bytes).with_context(|| format!("write {}", out.display()))?;
+            println!("saved {} ({} bytes)", out.display(), bytes.len());
+        }
+    }
     Ok(())
 }
 

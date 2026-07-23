@@ -45,6 +45,9 @@ pub struct Job {
     pub exclusive: bool,
     /// Per-run throwaway workspace with repo checkouts.
     pub workspace: Option<WorkspaceConfig>,
+    /// Glob patterns of files (relative to the run's working directory) to
+    /// keep as artifacts after the run.
+    pub artifacts: Vec<String>,
     pub completion: Option<GithubCompletion>,
     pub on_status: Option<OnStatusCallback>,
 }
@@ -198,6 +201,7 @@ impl Executor {
     pub fn start(
         pool: sqlx::PgPool,
         logs_dir: PathBuf,
+        artifacts_dir: PathBuf,
         max_concurrent: usize,
         checks: Arc<CheckRunsApi>,
     ) -> Self {
@@ -224,6 +228,7 @@ impl Executor {
                         let Some(job) = maybe else { break; };
                         let pool = pool.clone();
                         let logs_dir = logs_dir.clone();
+                        let artifacts_dir = artifacts_dir.clone();
                         let checks = checks.clone();
                         let cancels = cancels_disp.clone();
                         let semaphore = semaphore_disp.clone();
@@ -241,7 +246,7 @@ impl Executor {
                             // the DB drain marks it accordingly.
                             let Ok(permit) = semaphore.acquire_owned().await else { return; };
                             let _permit = permit;
-                            run_job(job, pool, logs_dir, cancels, checks).await;
+                            run_job(job, pool, logs_dir, artifacts_dir, cancels, checks).await;
                         });
                     }
                 }
@@ -299,6 +304,7 @@ async fn run_job(
     job: Job,
     pool: sqlx::PgPool,
     logs_dir: PathBuf,
+    artifacts_dir: PathBuf,
     cancels: Arc<DashMap<Uuid, Arc<Notify>>>,
     checks: Arc<CheckRunsApi>,
 ) {
@@ -372,8 +378,19 @@ async fn run_job(
         Some(tokio::time::Instant::now() + job.timeout)
     };
 
-    // Per-run workspace, when configured: <dir>/<hook>-<run_id>.
+    // Per-run artifact directory; the command may drop files there directly.
     let mut job = job;
+    let run_artifacts_dir = artifacts_dir.join(run_id.to_string());
+    if let Err(e) = std::fs::create_dir_all(&run_artifacts_dir) {
+        warn!(%run_id, error=%e, "cannot create artifacts dir");
+    } else {
+        job.env.push((
+            "HORIZON_ARTIFACTS_DIR".into(),
+            run_artifacts_dir.display().to_string(),
+        ));
+    }
+
+    // Per-run workspace, when configured: <dir>/<hook>-<run_id>.
     let mut workspace_dir: Option<PathBuf> = None;
     if let Some(ws) = &job.workspace {
         let dir = ws.dir.join(format!("{}-{}", job.hook, run_id));
@@ -479,6 +496,24 @@ async fn run_job(
             ),
         }
     };
+
+    // Collect declared artifacts (any run status) before the workspace goes.
+    if !job.artifacts.is_empty() {
+        let base = workspace_dir
+            .clone()
+            .or_else(|| std::env::current_dir().ok());
+        if let Some(base) = base {
+            match collect_artifacts(&base, &job.artifacts, &run_artifacts_dir) {
+                Ok(n) => log_note(&log_arc, &format!("collected {n} artifact file(s)")).await,
+                Err(e) => {
+                    warn!(%run_id, error=%e, "artifact collection failed");
+                    log_note(&log_arc, &format!("artifact collection failed: {e}")).await;
+                }
+            }
+        }
+    }
+    // Drop the artifacts dir when nothing ended up in it.
+    let _ = std::fs::remove_dir(&run_artifacts_dir);
 
     let tail = read_tail(&log_path, 4096).await.unwrap_or_default();
     finalize(
@@ -652,6 +687,56 @@ fn workspace_steps(
         steps.push(("pre_command".to_string(), c));
     }
     Ok(steps)
+}
+
+/// Copy files under `base` whose base-relative path matches any of the glob
+/// `patterns` into `dest`, preserving relative paths. Symlinks are skipped.
+/// Returns the number of files copied.
+fn collect_artifacts(base: &Path, patterns: &[String], dest: &Path) -> anyhow::Result<usize> {
+    let compiled: Vec<glob::Pattern> = patterns
+        .iter()
+        .map(|p| glob::Pattern::new(p).map_err(|e| anyhow::anyhow!("bad pattern '{p}': {e}")))
+        .collect::<Result<_, _>>()?;
+
+    let mut copied = 0usize;
+    let mut stack = vec![base.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            // Never descend into the destination itself.
+            if path == dest {
+                continue;
+            }
+            let Ok(ft) = entry.file_type() else { continue };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            let Ok(rel) = path.strip_prefix(base) else {
+                continue;
+            };
+            if !compiled.iter().any(|p| p.matches_path(rel)) {
+                continue;
+            }
+            let target = dest.join(rel);
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| anyhow::anyhow!("create {}: {e}", parent.display()))?;
+            }
+            std::fs::copy(&path, &target).map_err(|e| {
+                anyhow::anyhow!("copy {} -> {}: {e}", rel.display(), target.display())
+            })?;
+            copied += 1;
+        }
+    }
+    Ok(copied)
 }
 
 /// Directory name for a clone URL: last path segment without `.git`.
@@ -885,6 +970,36 @@ mod tests {
             redact_url("https://h/org/repo.git"),
             "https://h/org/repo.git"
         );
+    }
+
+    #[test]
+    fn collect_artifacts_matches_globs_and_preserves_paths() {
+        let base = std::env::temp_dir().join("horizon-artifacts-test-base");
+        let dest = std::env::temp_dir().join("horizon-artifacts-test-dest");
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&dest);
+        std::fs::create_dir_all(base.join("a/logs")).unwrap();
+        std::fs::write(base.join("report.tar"), b"t").unwrap();
+        std::fs::write(base.join("a/logs/x.log"), b"x").unwrap();
+        std::fs::write(base.join("a/logs/y.txt"), b"y").unwrap();
+        std::fs::write(base.join("skip.bin"), b"s").unwrap();
+
+        let n = collect_artifacts(
+            &base,
+            &["*.tar".to_string(), "a/logs/**/*.log".to_string()],
+            &dest,
+        )
+        .unwrap();
+        assert_eq!(n, 2);
+        assert!(dest.join("report.tar").exists());
+        assert!(dest.join("a/logs/x.log").exists());
+        assert!(!dest.join("a/logs/y.txt").exists());
+        assert!(!dest.join("skip.bin").exists());
+
+        assert!(collect_artifacts(&base, &["[".to_string()], &dest).is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&dest);
     }
 
     #[test]

@@ -282,6 +282,26 @@ setup step fails the run.
 }
 ```
 
+**Artifacts.** `"artifacts"` on a hook lists glob patterns (relative to the
+run's working directory — the workspace for workspace hooks) of files to keep
+after the run, whatever its status:
+
+```json
+"artifacts": ["bflat-ts/te_logs.tar", "bflat-ts/meson-logs/**"]
+```
+
+Matches are copied to `<artifacts_dir>/<run-id>/…` (settings `artifacts_dir`,
+default `./artifacts`) before the workspace is deleted, preserving relative
+paths. The command can also drop files directly into `$HORIZON_ARTIFACTS_DIR`.
+Retrieve them later:
+
+```bash
+horizon runs artifacts <run-id>                       # list
+horizon runs artifacts <run-id> out/report.tar -o r.tar   # download
+```
+
+Nothing is pruned automatically — clean `<artifacts_dir>` per your own policy.
+
 `url` and `ref` support `$VAR` / `${VAR}` expansion from the run environment:
 branches can come from the request body (`env_from_body`, as above — trigger
 with `curl -d '{"branch":"feature/x"}'`), from `HORIZON_REF` on GitHub App
@@ -341,6 +361,7 @@ horizon runs ls --limit 20
 horizon runs show <run-id>
 horizon runs logs <run-id> --tail 4096
 horizon runs stop <run-id>           # cancel a queued / kill a running run
+horizon runs artifacts <run-id> [PATH] [-o FILE]   # list / download artifacts
 
 # service
 horizon up | down | status           # docker compose, or --systemd
@@ -356,6 +377,8 @@ Under `/api` (Bearer `api_token`):
 | GET  | `/api/runs/:id`             | one run |
 | GET  | `/api/runs/:id/logs?tail=N` | log tail (bytes) |
 | POST | `/api/runs/:id/stop`        | cancel a queued / kill a running run |
+| GET  | `/api/runs/:id/artifacts`   | list run artifacts |
+| GET  | `/api/runs/:id/artifacts/<path>` | download one artifact |
 | POST | `/api/reload`               | reload hooks |
 
 Webhooks are served at each hook's configured `path` (POST only).

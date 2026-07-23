@@ -97,6 +97,7 @@ pub async fn handle(state: PlainState, headers: HeaderMap, body: Bytes) -> Respo
         user: state.cfg.user.clone(),
         exclusive: state.cfg.exclusive,
         workspace: state.cfg.workspace.clone(),
+        artifacts: state.cfg.artifacts.clone(),
         completion: None,
         on_status,
     };

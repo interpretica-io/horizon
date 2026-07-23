@@ -14,6 +14,7 @@ use crate::store::{self, Run};
 pub struct ApiState {
     pub pool: sqlx::PgPool,
     pub executor: Executor,
+    pub artifacts_dir: std::path::PathBuf,
 }
 
 #[derive(Deserialize)]
@@ -116,6 +117,89 @@ pub async fn get_run_logs(
             "text/plain; charset=utf-8",
         )],
         buf,
+    )
+        .into_response())
+}
+
+#[derive(serde::Serialize)]
+pub struct ArtifactEntry {
+    pub path: String,
+    pub size: u64,
+}
+
+/// `GET /api/runs/:id/artifacts` — list a run's artifact files.
+pub async fn list_artifacts(
+    State(state): State<Arc<ApiState>>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Vec<ArtifactEntry>>, Response> {
+    if store::get_run(&state.pool, id)
+        .await
+        .map_err(internal)?
+        .is_none()
+    {
+        return Err((StatusCode::NOT_FOUND, "not found\n").into_response());
+    }
+    let base = state.artifacts_dir.join(id.to_string());
+    let mut out = Vec::new();
+    let mut stack = vec![base.clone()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(ft) = entry.file_type() else { continue };
+            if ft.is_dir() {
+                stack.push(path);
+            } else if ft.is_file() {
+                let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                if let Ok(rel) = path.strip_prefix(&base) {
+                    out.push(ArtifactEntry {
+                        path: rel.to_string_lossy().into_owned(),
+                        size,
+                    });
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(Json(out))
+}
+
+/// `GET /api/runs/:id/artifacts/*path` — download one artifact file.
+pub async fn get_artifact(
+    State(state): State<Arc<ApiState>>,
+    Path((id, rel)): Path<(Uuid, String)>,
+) -> Result<Response, Response> {
+    // Reject anything that could escape the run's artifact directory.
+    let rel_path = std::path::Path::new(&rel);
+    if rel_path.is_absolute()
+        || rel_path
+            .components()
+            .any(|c| !matches!(c, std::path::Component::Normal(_)))
+    {
+        return Err((StatusCode::BAD_REQUEST, "invalid path\n").into_response());
+    }
+    let file_path = state.artifacts_dir.join(id.to_string()).join(rel_path);
+    let bytes = tokio::fs::read(&file_path)
+        .await
+        .map_err(|_| (StatusCode::NOT_FOUND, "not found\n").into_response())?;
+    let name = rel_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "artifact".to_string());
+    Ok((
+        [
+            (
+                axum::http::header::CONTENT_TYPE,
+                "application/octet-stream".to_string(),
+            ),
+            (
+                axum::http::header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{name}\""),
+            ),
+        ],
+        bytes,
     )
         .into_response())
 }

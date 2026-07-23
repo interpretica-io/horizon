@@ -83,6 +83,7 @@ pub(crate) async fn serve(settings_path: String) -> anyhow::Result<()> {
     let executor = Executor::start(
         pool.clone(),
         settings.logs_dir.clone(),
+        settings.artifacts_dir.clone(),
         settings.executor.max_concurrent,
         checks.clone(),
     );
@@ -133,6 +134,7 @@ pub(crate) async fn serve(settings_path: String) -> anyhow::Result<()> {
     let api_state = Arc::new(api::ApiState {
         pool: pool.clone(),
         executor: executor.clone(),
+        artifacts_dir: settings.artifacts_dir.clone(),
     });
     let api_token = settings.api_token.clone().map(Arc::new);
     if api_token.is_none() {
@@ -143,6 +145,8 @@ pub(crate) async fn serve(settings_path: String) -> anyhow::Result<()> {
         .route("/runs/:id", get(api::get_run))
         .route("/runs/:id/logs", get(api::get_run_logs))
         .route("/runs/:id/stop", post(api::stop_run))
+        .route("/runs/:id/artifacts", get(api::list_artifacts))
+        .route("/runs/:id/artifacts/*path", get(api::get_artifact))
         .with_state(api_state);
     let reload_router = Router::new()
         .route("/reload", post(admin_reload))

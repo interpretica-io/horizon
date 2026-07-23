@@ -10,6 +10,9 @@ pub struct Settings {
     pub database_url: String,
     #[serde(default = "default_logs_dir")]
     pub logs_dir: PathBuf,
+    /// Where run artifacts are stored, one subdirectory per run id.
+    #[serde(default = "default_artifacts_dir")]
+    pub artifacts_dir: PathBuf,
     #[serde(default)]
     pub executor: ExecutorConfig,
     /// Hooks defined inline in the main settings file. Additional hooks are
@@ -91,6 +94,11 @@ pub struct PlainHook {
     /// Per-run throwaway workspace with repo checkouts (see [`WorkspaceConfig`]).
     #[serde(default)]
     pub workspace: Option<WorkspaceConfig>,
+    /// Glob patterns (relative to the run's working directory) of files to
+    /// keep as artifacts after the run, retrievable via API/CLI. The command
+    /// can also drop files into `$HORIZON_ARTIFACTS_DIR` directly.
+    #[serde(default)]
+    pub artifacts: Vec<String>,
     /// Overall run timeout (workspace setup + command); 0 disables it.
     #[serde(default = "default_timeout")]
     pub timeout_secs: u64,
@@ -123,6 +131,11 @@ pub struct GithubAppHook {
     /// Per-run throwaway workspace with repo checkouts (see [`WorkspaceConfig`]).
     #[serde(default)]
     pub workspace: Option<WorkspaceConfig>,
+    /// Glob patterns (relative to the run's working directory) of files to
+    /// keep as artifacts after the run, retrievable via API/CLI. The command
+    /// can also drop files into `$HORIZON_ARTIFACTS_DIR` directly.
+    #[serde(default)]
+    pub artifacts: Vec<String>,
     /// Overall run timeout (workspace setup + command); 0 disables it.
     #[serde(default = "default_gh_timeout")]
     pub command_timeout_secs: u64,
@@ -190,6 +203,9 @@ fn default_database_url() -> String {
 }
 fn default_logs_dir() -> PathBuf {
     PathBuf::from("./logs")
+}
+fn default_artifacts_dir() -> PathBuf {
+    PathBuf::from("./artifacts")
 }
 fn default_sig_header() -> String {
     "X-Hub-Signature-256".to_string()
