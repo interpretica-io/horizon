@@ -1,23 +1,32 @@
-# horizon
+<p align="center">
+  <img src=".github/assets/banner.jpg" alt="horizon" width="100%">
+</p>
 
-A small self-hosted **webhook runner**: it receives signed HTTP webhooks and runs
-shell commands in response, streaming output to per-run logs and (for GitHub
-Apps) reporting status back as Check Runs.
+<p align="center">
+  <a href="https://github.com/interpretica-io/horizon/releases/latest"><img src="https://img.shields.io/github/v/release/interpretica-io/horizon?sort=semver&display_name=tag" alt="Latest release"></a>
+  <img src="https://img.shields.io/badge/rust-2021-orange?logo=rust" alt="Rust 2021">
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/interpretica-io/horizon" alt="License"></a>
+</p>
 
-- **Plain hooks** — token- or HMAC-verified webhooks that run a command.
-- **GitHub App hooks** — verify the webhook, create/update a Check Run, run a
-  command with an installation token, and report `success`/`failure`/…
-- **`hooks.d/`** — drop one JSON file per hook; reload with **SIGHUP** or the CLI,
-  no restart.
-- **CLI** — manage hooks, trigger reloads, inspect runs, control the service.
+horizon is a self-hosted webhook runner. It checks the signature on an
+incoming HTTP webhook, runs the shell command you set up for that hook and
+streams the output into a log for the run. For a GitHub App hook it also
+reports the result back to GitHub as a Check Run.
 
-Requires **PostgreSQL**.
+- Plain hooks: a bearer token or an HMAC signature authorizes the call, then
+  the command runs.
+- GitHub App hooks: horizon verifies the webhook, creates a Check Run, runs the
+  command with an installation token and sets the Check Run's conclusion
+  (`success`, `failure` and so on) when it finishes.
+- `hooks.d/`: one JSON file per hook. Send SIGHUP or run `horizon reload` to
+  pick up changes; there's no restart.
+- The `horizon` CLI manages hooks, reloads them, inspects runs and controls the
+  service.
 
 ## Install
 
-Horizon needs **PostgreSQL**, and — if you use GitHub App hooks — a **public
-HTTPS** entry point (reverse proxy / tunnel) so GitHub can reach it. Pick one of
-the variants below.
+horizon needs PostgreSQL. If you use GitHub App hooks, GitHub also has to
+reach it over public HTTPS, so put a reverse proxy or a tunnel in front.
 
 | Variant | Best for | Postgres | Binary |
 |---|---|---|---|
@@ -27,12 +36,11 @@ the variants below.
 
 ---
 
-### Variant A — Docker Compose (recommended)
+### Variant A: Docker Compose (recommended)
 
-Pulls the prebuilt image and runs Horizon **+ PostgreSQL** together. No build,
-no Rust toolchain.
-
-**Prerequisites:** Docker Engine with the Compose plugin.
+This pulls the prebuilt image and runs horizon together with PostgreSQL. You
+don't build anything and don't need a Rust toolchain; Docker Engine with the
+Compose plugin is enough.
 
 **1. Create a working directory and fetch the files:**
 
@@ -44,7 +52,7 @@ curl -fsSLO $base/settings.json
 mkdir -p hooks.d secrets
 ```
 
-**2. Edit `settings.json`** — at minimum set a real `api_token`. Keep
+**2. Edit `settings.json`.** At minimum, set a real `api_token`. Leave
 `database_url` pointing at the bundled `postgres` service:
 
 ```json
@@ -52,9 +60,10 @@ mkdir -p hooks.d secrets
 "database_url": "postgres://horizon:horizon@postgres:5432/horizon"
 ```
 
-**3. Add hooks.** Drop one JSON fragment per hook into `hooks.d/` (see
-[Configuration](#configuration)). For GitHub App hooks, also place the app's
-private key in `secrets/` (mounted read-only at `/app/secrets`).
+**3. Add hooks.** Put one JSON fragment per hook into `hooks.d/` (see
+[Configuration](#configuration)). For GitHub App hooks, also copy the app's
+private key into `secrets/`; the container mounts it read-only at
+`/app/secrets`.
 
 **4. Start:**
 
@@ -62,7 +71,7 @@ private key in `secrets/` (mounted read-only at `/app/secrets`).
 docker compose up -d
 ```
 
-**5. Verify:**
+**5. Check that it runs:**
 
 ```bash
 docker compose ps
@@ -70,7 +79,7 @@ docker compose logs -f horizon
 curl -H "Authorization: Bearer <api_token>" http://127.0.0.1:8080/api/runs
 ```
 
-**Configuration knobs** (env vars read by `docker-compose.yml`):
+`docker-compose.yml` reads these environment variables:
 
 | Var | Default | |
 |---|---|---|
@@ -79,7 +88,7 @@ curl -H "Authorization: Bearer <api_token>" http://127.0.0.1:8080/api/runs
 | `POSTGRES_PASSWORD` | `horizon` | database password |
 | `RUST_LOG` | `info` | log level |
 
-**Manage:**
+Day-to-day commands:
 
 ```bash
 # reload hooks after editing hooks.d/ (no restart):
@@ -90,12 +99,12 @@ docker compose pull && docker compose up -d
 
 ---
 
-### Variant B — Ubuntu / Debian package (`.deb`)
+### Variant B: Ubuntu / Debian package (`.deb`)
 
-The native option: `apt` installs the binary, the systemd unit, the `horizon`
-service user, and `/etc/horizon`, and pulls in PostgreSQL.
+`apt` installs the binary, the systemd unit, the `horizon` service user and
+`/etc/horizon`, and pulls in PostgreSQL.
 
-**1. Install the package** — download the `.deb` for your arch from the
+**1. Install the package.** Download the `.deb` for your architecture from the
 [latest release](https://github.com/interpretica-io/horizon/releases/latest):
 
 ```bash
@@ -104,22 +113,22 @@ sudo apt install ./horizon_*.deb
 
 `postgresql` is a recommended dependency, so apt installs it unless you opt out.
 
-**2. Database — usually automatic.** When a local PostgreSQL is running, the
-package creates the `horizon` role and database itself (idempotently). If
-Postgres was installed in the same `apt` run and ended up configured *after*
-Horizon, or lives on another host, create it manually:
+**2. Database.** If a local PostgreSQL is running, the package creates the
+`horizon` role and database itself, and running it twice is safe. You have to
+create them by hand when Postgres lives on another host, or when apt installed
+Postgres in the same run but configured it after horizon:
 
 ```bash
 sudo -u postgres psql -c "CREATE USER horizon PASSWORD 'horizon';"
 sudo -u postgres psql -c "CREATE DATABASE horizon OWNER horizon;"
 ```
 
-(For a remote database set `"database_url"` in `/etc/horizon/settings.json`.)
+For a remote database, set `"database_url"` in `/etc/horizon/settings.json`.
 
-**3. Configure (usually nothing to do):** the install generated
+**3. Configure.** Usually there's nothing to do: the install wrote
 `/etc/horizon/settings.json` with a random `api_token` and
-`"run_user": "horizon"`. Everything else defaults sensibly; only set
-`"database_url"` there if Postgres isn't local (see
+`"run_user": "horizon"`, and the other settings have working defaults. Set
+`"database_url"` only if Postgres isn't local (see
 [Configuration](#configuration)).
 
 **4. Add a hook and start:**
@@ -130,11 +139,10 @@ sudo systemctl start horizon
 systemctl status horizon
 ```
 
-The CLI defaults to `./settings.json` when it exists, falling back to
-`/etc/horizon/settings.json` — so on a packaged install no `--config` is
-needed.
+The CLI reads `./settings.json` if it exists and falls back to
+`/etc/horizon/settings.json`, so a packaged install needs no `--config`.
 
-**Manage:**
+Day-to-day commands:
 
 ```bash
 sudo systemctl reload horizon        # SIGHUP = reload hooks
@@ -142,9 +150,9 @@ horizon hooks ls
 horizon runs ls
 ```
 
-**Expose via nginx (optional):** one command writes the site config
-(proxying `/hooks/` and `/api/` to the local Horizon), enables it, checks it
-with `nginx -t`, and reloads nginx:
+**Expose it through nginx (optional).** `horizon nginx` writes a site config
+that proxies `/hooks/` and `/api/` to the local horizon, enables it, checks it
+with `nginx -t` and reloads nginx:
 
 ```bash
 sudo horizon nginx horizon.example.com            # http
@@ -152,13 +160,14 @@ sudo horizon nginx horizon.example.com --https    # + certbot TLS
 sudo horizon nginx horizon.example.com --no-api   # keep /api/ local-only
 ```
 
-`--https` requires certbot (`sudo apt install certbot python3-certbot-nginx`).
-A reference template also ships at `/usr/share/horizon/nginx-horizon.conf`.
+`--https` needs certbot (`sudo apt install certbot python3-certbot-nginx`).
+The package also ships a reference template at
+`/usr/share/horizon/nginx-horizon.conf`.
 
-**Upgrade:** `sudo apt install ./horizon_<newer>.deb` — config in
-`/etc/horizon` is preserved.
+**Upgrade** with `sudo apt install ./horizon_<newer>.deb`; it keeps your config
+in `/etc/horizon`.
 
-**Other distros (no dpkg):** the install script does the same setup with a
+**Other distros (no dpkg).** The install script does the same setup with a
 static binary:
 
 ```bash
@@ -167,16 +176,16 @@ curl -fsSL https://raw.githubusercontent.com/interpretica-io/horizon/main/deploy
 
 ---
 
-### Variant C — From source
+### Variant C: From source
 
-**With Docker** (builds the image locally, starts Postgres + Horizon):
+With Docker, this builds the image locally and starts Postgres and horizon:
 
 ```bash
 git clone https://github.com/interpretica-io/horizon.git && cd horizon
 docker compose up -d
 ```
 
-**Native** (needs a Rust toolchain and a running PostgreSQL):
+Natively, you need a Rust toolchain and a running PostgreSQL:
 
 ```bash
 cargo build --release
@@ -186,9 +195,9 @@ export DATABASE_URL=postgres://horizon:horizon@127.0.0.1:5432/horizon
 
 ## Configuration
 
-`settings.json` holds global settings; hooks live as fragments in `hooks.d/`.
-Every field has a default, so a minimal file (what a packaged install
-generates) is just:
+`settings.json` holds the global settings, and hooks live as fragments in
+`hooks.d/`. Every field has a default, so the minimal file (the one a packaged
+install generates) is just:
 
 ```json
 {
@@ -197,7 +206,7 @@ generates) is just:
 }
 ```
 
-The full set, with defaults:
+All fields with their defaults:
 
 ```json
 {
@@ -211,13 +220,14 @@ The full set, with defaults:
 }
 ```
 
-Relative `hooks_dir` resolves against the settings file's directory; relative
-`logs_dir` against the working directory (the systemd unit runs in
-`/var/lib/horizon`, so logs land in `/var/lib/horizon/logs`).
+A relative `hooks_dir` resolves against the directory of the settings file; a
+relative `logs_dir` resolves against the working directory. The systemd unit
+runs in `/var/lib/horizon`, so its logs end up in `/var/lib/horizon/logs`.
 
-Each `hooks.d/*.json` file is one hook object or an array of them, loaded in
-filename order. `env` injects static environment variables; `env_from_body` maps
-request-body JSON fields (dotted paths) into environment variables:
+Each `hooks.d/*.json` file holds one hook object or an array of them, and
+horizon loads the files in filename order. `env` sets static environment
+variables; `env_from_body` copies fields of the JSON request body (dotted
+paths) into environment variables:
 
 ```json
 {
@@ -231,34 +241,41 @@ request-body JSON fields (dotted paths) into environment variables:
 }
 ```
 
-The command receives the raw request body on **stdin** and `HORIZON_*` env vars
-(`HORIZON_RUN_ID`, `HORIZON_HOOK`, plus repo/sha/ref/token for GitHub hooks).
+The command gets the raw request body on stdin and `HORIZON_*` variables in
+its environment: `HORIZON_RUN_ID` and `HORIZON_HOOK` always, plus the repo,
+sha, ref and token for GitHub hooks.
 
-**Run user.** When the service runs as **root**, each hook command can drop to
-an unprivileged OS user: set `"user": "..."` on the hook, or the global
-`"run_user": "..."` in `settings.json` as the default for hooks that don't set
-their own. The child gets that user's uid/gid/supplementary groups and
-`HOME`/`USER`/`LOGNAME`. The `.deb` runs the service as root with
-`"run_user": "horizon"`, so nothing runs as root unless a hook explicitly says
-`"user": "root"`. If the service is *not* root, a hook naming any other user
-fails at run time (naming the service's own user is a no-op).
+### Run user
 
-**Exclusive runs.** With `"exclusive": true` on a hook, its runs are
-serialized: a newly triggered run stays `queued` until the previous one
-finishes, then starts. Runs of different hooks are unaffected (the global
-`executor.max_concurrent` still applies). A queued exclusive run can be
-dropped with `horizon runs stop <id>` before it ever starts.
+When the service runs as root, each hook command can drop to an unprivileged
+OS user. Set `"user": "..."` on the hook, or set the global `"run_user"` in
+`settings.json` as the default for hooks without their own. The child gets
+that user's uid, gid and supplementary groups, plus `HOME`, `USER` and
+`LOGNAME`. The `.deb` runs the service as root with `"run_user": "horizon"`,
+so nothing runs as root unless a hook asks for `"user": "root"` explicitly. A
+service that isn't root fails any run whose hook names another user; naming
+the service's own user changes nothing.
 
-**Workspaces (CI-style runs).** A hook with a `workspace` block gets a fresh
-`<dir>/<hook>-<run-id>` directory for every run, so parallel runs are fully
-isolated (bounded only by `executor.max_concurrent`). Before the hook command
-runs, Horizon clones the configured repos into it, checks out the requested
-refs, and runs the optional `pre_command`. The command then executes with the
-workspace as its working directory and `HORIZON_WORKSPACE` in the environment;
-afterwards the directory is deleted (`"keep": true` preserves it, e.g. for
-debugging). All setup output lands in the run log; the hook's `timeout_secs`
-covers setup plus command (`0` disables the timeout entirely); a failing
-setup step fails the run.
+### Exclusive runs
+
+`"exclusive": true` serializes the runs of one hook. A new run stays `queued`
+until the previous one finishes. Other hooks aren't affected, though the
+global `executor.max_concurrent` still applies. `horizon runs stop <id>` drops
+a queued exclusive run before it starts.
+
+### Workspaces (CI-style runs)
+
+A hook with a `workspace` block gets a fresh `<dir>/<hook>-<run-id>` directory
+for every run, so parallel runs don't share files; only
+`executor.max_concurrent` limits them. Before the command starts, horizon
+clones the configured repos into the workspace, checks out the requested refs
+and runs the optional `pre_command`. The command then runs inside the
+workspace with `HORIZON_WORKSPACE` set. Afterwards horizon deletes the
+directory unless the block says `"keep": true`, which helps with debugging.
+
+Setup output goes to the run log, and a failing setup step fails the run.
+The hook's `timeout_secs` covers setup and command together; `0` turns the
+timeout off.
 
 ```json
 {
@@ -282,52 +299,57 @@ setup step fails the run.
 }
 ```
 
-**Artifacts.** `"artifacts"` on a hook lists glob patterns (relative to the
-run's working directory — the workspace for workspace hooks) of files to keep
-after the run, whatever its status:
+`url` and `ref` expand `$VAR` and `${VAR}` from the run environment. A branch
+can come from the request body through `env_from_body`, as above (trigger it
+with `curl -d '{"branch":"feature/x"}'`), or from `HORIZON_REF` on GitHub App
+hooks; a token can come from the hook's static `env`. An unset or empty `ref`
+leaves the clone on its default branch, and `path` defaults to the repo's
+basename. You configure workspace hooks as JSON fragments
+(`horizon hooks add --from-file`).
+
+### Artifacts
+
+`"artifacts"` on a hook lists glob patterns of files to keep after the run,
+whatever its status. The patterns are relative to the run's working directory,
+which for a workspace hook is the workspace:
 
 ```json
 "artifacts": ["bflat-ts/te_logs.tar", "bflat-ts/meson-logs/**"]
 ```
 
-Matches are copied to `<artifacts_dir>/<run-id>/…` (settings `artifacts_dir`,
-default `./artifacts`) before the workspace is deleted, preserving relative
-paths. The command can also drop files directly into `$HORIZON_ARTIFACTS_DIR`.
-Retrieve them later:
+horizon copies the matches to `<artifacts_dir>/<run-id>/…` before it deletes
+the workspace, and keeps their relative paths. `artifacts_dir` is a setting
+and defaults to `./artifacts`. The command can also write files straight into
+`$HORIZON_ARTIFACTS_DIR`. To get them later:
 
 ```bash
 horizon runs artifacts <run-id>                       # list
 horizon runs artifacts <run-id> out/report.tar -o r.tar   # download
 ```
 
-Nothing is pruned automatically — clean `<artifacts_dir>` per your own policy.
+horizon never prunes artifacts, so clean `<artifacts_dir>` yourself.
 
-`url` and `ref` support `$VAR` / `${VAR}` expansion from the run environment:
-branches can come from the request body (`env_from_body`, as above — trigger
-with `curl -d '{"branch":"feature/x"}'`), from `HORIZON_REF` on GitHub App
-hooks, and tokens from the hook's static `env`. An unset or empty `ref` keeps
-the clone's default branch. `path` defaults to the repo basename. Workspace
-hooks are configured via JSON fragments (`horizon hooks add --from-file`).
+### Authentication
 
-**Authentication.** Every plain hook must set at least one of:
+Every plain hook sets `token`, `secret` or both:
 
-- `"token": "..."` — the caller sends `Authorization: Bearer <token>`. Simplest;
-  no signing. Best for scripts and CI.
-- `"secret": "..."` — the caller HMAC-SHA256-signs the body and sends it in
-  `X-Hub-Signature-256` (GitHub-style). Use for GitHub or when the body must be
-  tamper-proof.
+- With `"token": "..."` the caller sends `Authorization: Bearer <token>`. It's
+  the simplest option and needs no signing, which suits scripts and CI.
+- With `"secret": "..."` the caller signs the body with HMAC-SHA256 and sends
+  the signature in `X-Hub-Signature-256`, the way GitHub does. Use it for
+  GitHub, or whenever nobody should be able to alter the body on the way.
 
-Set both to require both. Requests that fail get `401`. (GitHub App hooks always
-use `webhook_secret`.)
+With both set, a request needs both. A request that fails the check gets
+`401`. GitHub App hooks always use `webhook_secret`.
 
-GitHub App integration (permissions, events, Check Runs) is set up the same way
-with `"type": "github_app"` — see `hooks.d/horizon-ci.json` for a full example.
+You set up a GitHub App hook (permissions, events, Check Runs) the same way,
+with `"type": "github_app"`; `hooks.d/horizon-ci.json` is a full example.
 
 ## CLI
 
-`horizon` is both the server (`serve`) and a control CLI. API commands read the
-URL and token from `settings.json` (override with `--url` / `--config` / env
-`HORIZON_URL`, `HORIZON_TOKEN`).
+`horizon` is both the server (`serve`) and the control CLI. API commands read
+the URL and token from `settings.json`; `--url`, `--config` and the
+`HORIZON_URL` and `HORIZON_TOKEN` variables override them.
 
 ```bash
 # hooks
@@ -369,7 +391,7 @@ horizon up | down | status           # docker compose, or --systemd
 
 ## HTTP API
 
-Under `/api` (Bearer `api_token`):
+Everything under `/api` takes the `api_token` as a bearer token:
 
 | Method | Path | |
 |---|---|---|
@@ -381,4 +403,4 @@ Under `/api` (Bearer `api_token`):
 | GET  | `/api/runs/:id/artifacts/<path>` | download one artifact |
 | POST | `/api/reload`               | reload hooks |
 
-Webhooks are served at each hook's configured `path` (POST only).
+Each hook's webhook listens on its configured `path` and accepts POST only.
